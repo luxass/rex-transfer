@@ -135,9 +135,7 @@ else:
         require(manifest(root) == digest, 'Transferred workspace has changed')
         print('published')
         sys.exit(0)
-    if current is not None:
-        with os.scandir(root) as listing:
-            require(next(listing, None) is None, 'Target directory is not empty')
+    require(current is None, 'Plain destination is occupied; choose a fresh directory')
     if action == 'reserve':
         root.parent.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix='.rex-plain-', dir=root.parent))

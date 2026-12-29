@@ -1,7 +1,11 @@
-# Rex action and worker
+# Rex action
 
-See the [installation and recovery guide](../../README.md) and [verification procedure](../../docs/verification.md).
+Load this directory as `transfer_pi_session`. The one palette action uses native pickers for source machine, session and destination. The initiating machine must be either the source or target. Start in a local window: Rex routes layers to the host of the focused pane.
 
-`init.lua` runs in the initiating Rex server. It opens the local `run.lua` worker in a layer so it can outlive the palette action. `plan.lua` resolves one SSH host and the local host, validates the sidecar against Rex and maps the root. `runner.lua` rechecks step outputs using `steps.lua` and `journal.lua`. A fork is a new Pi session. It is not safe to close the original merely because a new process started.
+- `init.lua` opens the palette and handles native worker prompts through `rex.invoke`.
+- `run.lua` prepares the preview without a pane, then opens a floating progress terminal for the approved journal. `selection.lua` discovers sessions only on the chosen machine. `worker_prompt.lua` falls back to terminal input when native prompts are unavailable.
+- `plan.lua` and `path_map.lua` prepare a single preview. A nil workspace means conversation only.
+- `steps.lua`, `runner.lua` and `journal.lua` verify each step and record progress. A launch attempt is never silently repeated.
+- `ports/` contains Rex, Pi, SSH and workspace operations. Git previews use temporary Git objects, not a merge in the live checkout.
 
-Keep Rex calls in `ports/rex_port.lua`, session assumptions in `ports/pi_agent.lua` and SSH in `ports/ssh_transport.lua`. Remote scripts run through `sh -s` because the login shell may be fish. Git ships a temporary bundle; plain transfers stage a private rsync tree. Neither requires SSH access back to the initiating machine.
+[User guide](../../README.md) · [Verification](../../docs/verification.md)

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 parser = argparse.ArgumentParser()
 parser.add_argument('host', choices=['devbox-1', 'devbox-2', 'devbox-3'])
-parser.add_argument('--git-only', action='store_true')
+parser.add_argument('--home-only', action='store_true')
 parser.add_argument('--one-request', action='store_true')
 args = parser.parse_args()
 label = 'rex-trial-' + secrets.token_hex(10)
@@ -44,7 +44,7 @@ def blocks(away):
 
 
 def worker(*flags, expect=True):
-    cmd = ['rex','do','live.lua', 'host='+args.host, 'base='+str(base), 'remote='+dest, 'label='+label, 'confirm=false' if 'cancel=true' in flags else 'confirm=true', *flags]
+    cmd = ['rex','do','live.lua', 'host='+args.host, 'base='+str(base), 'remote='+dest, 'label='+label, *flags]
     result = run(cmd, timeout=200, expect=expect)
     print(result.strip()[-900:], flush=True)
     return result
@@ -125,7 +125,6 @@ def git_trial():
         time.sleep(.5)
     assert side.exists(), 'No Pi sidecar in trial pane '+pane
     send = ('block_id='+pane,'keep_source=true')
-    worker(*send,'dry_run=true')
     worker(*send,'cancel=true','root='+dest+'/app')
     assert not list((base/'journal').glob('*.json'))
     remote(f'test ! -e {dest}/app')
@@ -151,9 +150,10 @@ def git_trial():
     grep -q {label} {dest}/sessions/*.jsonl
     printf remote > pkg/note''')
     pull = ('block_id='+block,'pull=true')
-    worker(*pull,'root='+str(root), 'dry_run=true',expect=False)
+    preview = worker(*pull,'root='+str(root),'cancel=true')
+    assert 'Alternate folder:' in preview
     assert git('write-tree')==index
-    worker(*pull,'root='+str(base/'back'),'fresh=true')
+    worker(*pull,'root='+str(base/'back'))
     assert (base/'back/pkg/note').read_text()=='remote'
     assert not any(item['block_id']==block for item in blocks(True))
     second, = [p for p in (base/'journal').glob('*.json') if p!=j]
@@ -162,6 +162,50 @@ def git_trial():
     assert any(item['block_id']==result['start_agent']['block_id'] for item in blocks(False))
     print('Local fork',result['start_agent'],'transcript',result['quiesce']['transcript_sha256'])
     assert any(label in p.read_text() and 'rex-transfer' in p.read_text() for p in (base/'sessions').glob('*.jsonl') if p!=transcript)
+
+
+def home_trial():
+    # Keep the real guest home as cwd but put every trial file in its owned root.
+    guest_home = str(Path(dest).parent)
+    trial = base / 'home.jsonl'
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [
+        dict(type='session', version=3, id=str(uuid.uuid4()), timestamp=now, cwd=guest_home),
+        dict(type='message', id='abd10123', parentId=None, timestamp=now,
+             message=dict(role='user', content=label, timestamp=int(time.time()*1000)))
+    ]
+    trial.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    run(['scp','-q','-oBatchMode=yes',str(trial),'agent@'+args.host+':'+dest+'/home.jsonl'])
+    flags = ['--offline','--no-context-files','--no-extensions','--no-tools','--no-mcp',
+             '--no-approve','--no-skills','--no-prompt-templates','--session-dir',dest+'/sessions']
+    pane = json.loads(rex(True,'run','--session',owned[True],'--focus=false','--keep-open','--shell=none','--cwd',guest_home,
+                          '--json','--',remote('command -v pi'),*flags,'-e',dest+'/index.ts','--session',dest+'/home.jsonl'))['block_ids'][0]
+    for _ in range(15):
+        if remote(f'if test -f "$HOME/.local/state/pi-rex/blocks/{pane.removeprefix("block:")}.json"; then echo yes; fi'):
+            break
+        time.sleep(.5)
+    else:
+        screen = rex(True, 'capture', '--session', owned[True], '--block', pane, '--trim')
+        problems = [s for s in screen.splitlines() if 'error' in s.lower() or 'not found' in s.lower() or 'failed' in s.lower() or 'invalid' in s.lower()]
+        raise RuntimeError(f'No passive Pi sidecar on guest: {problems[:2]}')
+    folder = base / 'Rex Imports' / label
+    if not args.home_only:
+        checkout = base / 'existing'
+        run(['git','clone','-q','--no-local',str(base/'app'),str(checkout)])
+        (checkout/'PLAN.md').write_text('local only')
+        output = worker('block_id='+pane,'pull=true','keep_source=true',
+                        'project=~/'+label+'/app','root='+str(checkout))
+        assert 'Keep untracked: PLAN.md' in output
+        assert (checkout/'PLAN.md').read_text() == 'local only'
+        assert (checkout/'pkg/note').read_text() == 'remote'
+    opts = ('block_id='+pane,'pull=true','conversation=true','root='+str(folder))
+    worker(*opts,'cancel=true')
+    assert not folder.exists()
+    worker(*opts)
+    assert folder.is_dir() and not list(folder.iterdir())
+    assert any('No project files moved' in path.read_text() and label in path.read_text()
+               for path in (base/'sessions').glob('*.jsonl'))
+    assert not any(item['block_id']==pane for item in blocks(True))
 
 
 if not __debug__:
@@ -177,15 +221,16 @@ try:
     remote(f'mkdir -m 700 {dest}; echo {label} > {dest}/owner; mkdir {dest}/sessions')
     created = True
     (base/'sessions').mkdir()
-    shutil.copyfile('../../../pi/index.ts',base/'index.ts')
+    shutil.copyfile('../../../pi/record.ts',base/'index.ts')
     run(['scp','-q','-oBatchMode=yes',str(base/'index.ts'),'agent@'+args.host+':'+dest+'/index.ts'])
     for away, directory in [(False,str(base)),(True,dest)]:
         data=json.loads(rex(away,'session','new',label,'--json','--cwd',directory,'--','sleep','900'))
         owned[away]=data['session_id']
         print('Created', owned[away],[(b['window_id'],b['block_id']) for b in blocks(away)], flush=True)
-    if not args.git_only:
+    if not args.home_only:
         plain()
-    git_trial()
+        git_trial()
+    home_trial()
     print('PASS',label)
 finally:
     for away,sid in owned.items():

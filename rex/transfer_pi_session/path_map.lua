@@ -1,66 +1,91 @@
--- Pure: where a source path lives on the target. Paths under the source home move
--- under the target home; every other path keeps its place.
-
+-- Remote metadata may suggest a directory; it cannot select a hidden config
+-- path, escape a chosen root, or silently redirect an approved destination.
+local shell = require("shell")
 local M = {}
 
-local function strip_trailing_slash(path)
-	if #path > 1 then
-		path = path:gsub("/+$", "")
-	end
+local function valid(path)
+	return type(path) == "string" and path:sub(1,1) == "/" and path ~= "/"
+		and not path:find("%c") and not path:find("//") and not (path .. "/"):find("/%.%.?/")
+end
+
+function M.absolute(path, home)
+	path = path:gsub("^~/", function() return home .. "/" end):gsub("/+$", "")
+	assert(valid(path) and path ~= home, "Choose a project directory, not home or a filesystem root")
 	return path
 end
 
----@param path string        absolute path on the source
----@param source_home string
----@param target_home string
----@return string
-function M.map_path_to_target(path, source_home, target_home)
-	path = strip_trailing_slash(path)
-	source_home = strip_trailing_slash(source_home)
-	target_home = strip_trailing_slash(target_home)
-	if path == source_home then
-		return target_home
-	end
-	if path:sub(1, #source_home + 1) == source_home .. "/" then
-		return target_home .. path:sub(#source_home + 1)
-	end
-	return path
+function M.project(transport, host, path)
+	local value = M.absolute(path, host.home)
+	local out = transport.must_run_script(host, shell.script({DIR=value}, {"DIR"}, [[
+cd -P "$DIR"
+[ "$PWD" != / ] && [ ! "$PWD" -ef "$HOME" ] || exit 1
+pwd -P
+]]), "checking project directory")
+	return M.absolute(out:gsub("\n$", ""), host.home)
 end
 
----Joins a root and a git prefix ("" or "sub/dir/") into a directory path.
----@param root string
----@param prefix string?
----@return string
+local function safe_component(name)
+	local safe = name:gsub("[^%w._%-]", "-"):gsub("^[%.%-]+", ""):sub(1,80)
+	return safe ~= "" and safe or "session"
+end
+
+function M.suggest(plan)
+	local workspace = plan.workspace
+	local home = plan.target.home
+	local incoming = home .. "/Rex Imports/"
+	if not workspace then return incoming .. safe_component(plan.session_label) end
+	local root = M.absolute(workspace.root, plan.source.home)
+	if root:sub(1,#plan.source.home+1) == plan.source.home .. "/" then
+		local suffix = root:sub(#plan.source.home+1)
+		if not suffix:find("/%.") then return home .. suffix end
+	end
+	return incoming .. safe_component(root:match("[^/]+$"))
+end
+
 function M.join_prefix(root, prefix)
-	prefix = (prefix or ""):gsub("/+$", "")
-	if prefix == "" then
-		return root
-	end
-	return strip_trailing_slash(root) .. "/" .. prefix
+	if not prefix or prefix == "" then return root end
+	local path = root .. "/" .. prefix:gsub("/+$", "")
+	assert(valid(path), "Invalid repository subdirectory")
+	return path
 end
 
-function M.destination(root, source_home, target_home, override, interactive)
-	local mapped
-	if root:sub(1, #source_home+1) == source_home .. "/" then
-		mapped = M.map_path_to_target(root, source_home, target_home)
-	end
-	local choice = override or mapped
-	if interactive and not override then
-		local actions = { { id = "edit", title = "Choose another directory…" } }
-		if mapped then table.insert(actions, 1, { id = "default", title = mapped }) end
-		local selected = rex.ui.pick({title="Restore workspace to", items=actions})
-		if not selected then error("Cancelled", 0) end
-		if selected == "edit" then
-			choice = rex.ui.input({title = "Destination directory", placeholder = mapped or "~/dev/project"})
-		end
-	end
-	if not choice then error("Choose an explicit destination (root=/absolute/path)", 0) end
-	choice = strip_trailing_slash(choice:gsub("^~/", function() return target_home .. "/" end))
-	if choice == "/" or choice == target_home or choice:sub(1,1) ~= "/" or choice:find("%c")
-		or choice:find("//") or (choice .. "/"):find("/%.%.?/") then
-		error("Choose a safe absolute workspace directory", 0)
-	end
-	return choice
+-- Use one round trip even if there are many earlier imports. A dangling
+-- symlink counts as taken. Recheck the approved path at publication time.
+function M.available(transport, target, base, suffix)
+	base = M.absolute(base, target.home)
+	assert(not base:find("/%."), "Choose a visible destination outside configuration directories")
+	local script = shell.script({BASE=base, SUFFIX=suffix or ""}, {"BASE", "SUFFIX"}, [[
+p=${BASE%/*}
+while [ -n "$p" ]; do
+  [ ! -L "$p" ] && { [ ! -e "$p" ] || [ -d "$p" ]; } || exit 1
+  p=${p%/*}
+done
+candidate=$BASE
+n=1
+while [ -e "$candidate" ] || [ -L "$candidate" ]; do
+  if [ -z "$SUFFIX" ]; then candidate=$BASE-$((n+1))
+  elif [ "$n" = 1 ]; then candidate=$BASE$SUFFIX
+  else candidate=$BASE$SUFFIX-$n; fi
+  n=$((n+1)); [ "$n" -lt 10000 ] || exit 1
+done
+printf '%s\n' "$candidate"
+]])
+	local found = transport.must_run_script(target, script, "checking destination"):gsub("\n$", "")
+	local ending = found:sub(#base+1)
+	local extra = suffix or ""
+	assert(found:sub(1,#base) == base and (ending == "" or ending == extra or
+		(ending:sub(1,#extra) == extra and ending:sub(#extra+1):match("^%-%d+$"))), "Unexpected destination")
+	return M.absolute(found,target.home)
+end
+
+function M.reserve(transport, plan)
+	local root = plan.target_root
+	assert(M.available(transport, plan.target, root) == root, "Destination taken since preview; retry")
+	transport.must_run_script(plan.target, shell.script({ROOT=root}, {"ROOT"}, [[
+umask 077
+mkdir -p "${ROOT%/*}"
+mkdir "$ROOT"
+]]), "creating conversation folder")
 end
 
 return M

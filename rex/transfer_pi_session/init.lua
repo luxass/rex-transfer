@@ -1,15 +1,5 @@
--- "Transfer pi Session to Host…": moves the pi session in a pane to another Rex
--- host. This file is only the entry point: it chooses the pane and the host, then
--- starts the worker (run.lua) in a floating pane, because a transfer outlasts an
--- action's 30 seconds and its progress should be visible.
---
--- Run it from the palette, from a key, from pi with /transfer [host], or:
---   rex do transfer_pi_session host=exe-dev-box
---
--- See README.md beside this file for how the transfer works.
-
-local pi_sidecar = require("transfer_pi_session.pi_sidecar")
-
+-- Native preparation runs without a pane. Open the floating layer only for
+-- a confirmed transfer or a client without native UI.
 local WORKER_SCRIPT = os.getenv("HOME") .. "/.config/rex/transfer_pi_session/run.lua"
 local SHELL_FLAVOR = "com.superlogical.terminal.shell"
 -- x, y, width, height as fractions of the window.
@@ -17,8 +7,14 @@ local WORKER_PANE_BOUNDS = { 0.15, 0.2, 0.7, 0.6 }
 
 -- sh: runs the worker; a failure stays on screen until Enter, a success for a moment.
 local WORKER_WRAPPER = [[
+saved=$(stty -g 2>/dev/null)
+if [ -n "$saved" ] && stty -icanon -isig -echo min 1 time 0; then
+  trap 'stty "$saved"' EXIT
+  export REX_TRANSFER_KEYS=1
+fi
 "$@"
 code=$?
+if [ -n "$saved" ]; then stty "$saved"; fi
 if [ "$code" -ne 0 ]; then
   printf '\nPress Enter to close. '
   read -r _
@@ -33,6 +29,12 @@ local function rex_cli_path()
 	if bin_dir and bin_dir ~= "" then
 		return bin_dir .. "/rex"
 	end
+	-- The macOS app's configuration process does not inherit the login
+	-- shell's PATH or the REX_BIN_DIR exported into terminal panes.
+	local bundled = os.getenv("HOME") .. "/Library/Application Support/com.superlogical.rex/"
+		.. "RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+	local exists = rex.exec({"/bin/test", "-x", bundled})
+	if exists and exists.ok then return bundled end
 	return "rex"
 end
 
@@ -40,130 +42,82 @@ local function fail(message)
 	error("transfer pi session: " .. message, 0)
 end
 
----The blocks of the session that have a pi sidecar, with the window each is in.
-local function find_pi_blocks()
-	local found = {}
-	local result = rex.session.list_blocks({})
-	for _, block in ipairs((result and result.blocks) or {}) do
-		local sidecar = pi_sidecar.read_sidecar(block.block_id)
-		if sidecar then
-			table.insert(found, { block_id = block.block_id, window_id = block.window_id, label = block.label, sidecar = sidecar })
-		end
+-- Scripts cannot show UI directly. rex.invoke routes one question back
+-- through this action so SSH discovery and Git checks stay outside its timeout.
+local function open_worker(ctx, options)
+	local command = {"sh", "-c", WORKER_WRAPPER, "transfer-pi-session", rex_cli_path(),
+		"--timeout", "6m", "do", WORKER_SCRIPT}
+	if options then
+		table.insert(command, "--args")
+		table.insert(command, rex.json.encode(options))
 	end
-	return found
-end
-
----The pane to transfer: the one named, else the focused one if pi runs there,
----else the session's only pi pane, else the person's choice.
-local function choose_pi_block(ctx, args)
-	local pi_blocks = find_pi_blocks()
-	local wanted = args.block_id or ctx.block_id
-	for _, block in ipairs(pi_blocks) do
-		if block.block_id == wanted then
-			return block
-		end
-	end
-	if args.block_id then
-		fail("no pi session is known for " .. args.block_id)
-	end
-	if #pi_blocks == 0 then
-		fail("no pane in this session runs pi with the rex-transfer extension loaded (run /reload in pi)")
-	end
-	if #pi_blocks == 1 then
-		return pi_blocks[1]
-	end
-
-	local items = {}
-	for _, block in ipairs(pi_blocks) do
-		table.insert(items, {
-			id = block.block_id,
-			title = block.label ~= "" and block.label or "pi",
-			subtitle = block.sidecar.cwd,
-			icon = "terminal",
-		})
-	end
-	local chosen = rex.ui.pick({ title = "Transfer which pi session?", items = items })
-	if chosen == nil then
-		return nil
-	end
-	for _, block in ipairs(pi_blocks) do
-		if block.block_id == chosen then
-			return block
-		end
-	end
-end
-
-local function choose_host(args, pull)
-	if args.host then
-		return args.host
-	end
-	local labels = rex.servers()
-	if #labels == 0 then
-		fail("no other Rex hosts; add one with `rex hosts add LABEL ssh://USER@HOST`")
-	end
-	local items = {}
-	for _, label in ipairs(labels) do
-		table.insert(items, { id = label, title = label, icon = "server" })
-	end
-	return rex.ui.pick({ title = pull and "Bring pi session from" or "Transfer pi session to", placeholder = "Filter hosts", items = items })
-end
-
-local function transfer_pi_session(ctx, args, pull)
-	local block = pull and { window_id = ctx.window_id } or choose_pi_block(ctx, args)
-	if not block then
-		return
-	end
-	local host = choose_host(args, pull)
-	if not host then
-		return
-	end
-
-	local command = { "sh", "-c", WORKER_WRAPPER, "transfer-pi-session", rex_cli_path(), "do", WORKER_SCRIPT }
-	if pull then
-		table.insert(command, "pull=true")
-	else
-		table.insert(command, "block_id=" .. block.block_id)
-	end
-	table.insert(command, "host=" .. host)
-	for _, flag in ipairs({ "dry_run", "keep_source", "fresh" }) do
-		if args[flag] then
-			table.insert(command, flag .. "=true")
-		end
-	end
-
 	local layer, err = rex.session.new_layer({
-		window_id = block.window_id,
+		window_id = ctx.window_id,
 		bounds = WORKER_PANE_BOUNDS,
 		focus = true,
-		layout = rex.layout.block({ flavor = SHELL_FLAVOR, options = { command = command } }),
+		layout = rex.layout.block({flavor=SHELL_FLAVOR, options={command=command}}),
 	})
-	if layer == nil then
-		fail("can't open the transfer pane: " .. tostring(err))
+	if not layer then fail("Cannot open transfer pane: " .. tostring(err)) end
+	return {opened=true}
+end
+
+local function ask(request)
+	local answer, reason, detail
+	if request.kind == "pick" then
+		answer, reason, detail = rex.ui.pick(request.spec)
+	elseif request.kind == "input" then
+		answer, reason, detail = rex.ui.input(request.spec)
+	else
+		fail("Unknown worker prompt")
 	end
-	return { block_id = block.block_id, host = host }
+	return {answer=answer, reason=reason, detail=detail}
 end
 
 rex.action({
 	name = "transfer_pi_session",
-	title = "Transfer pi Session to Host…",
-	description = "Move the pi session in this pane, with its working tree, to another Rex host",
+	title = "Transfer Pi Session…",
+	description = "Pick a source machine, then a saved Pi conversation",
 	category = "Agents",
-	keywords = "pi agent transfer move handoff teleport remote host ssh session",
-	args = {
-		host = "string?",
-		block_id = "string?",
-		dry_run = "boolean?",
-		keep_source = "boolean?",
-		fresh = "boolean?",
-	},
-	run = function(ctx, args) return transfer_pi_session(ctx, args, false) end,
-})
-
-rex.action({
-	name = "bring_pi_session",
-	title = "Bring Pi Session Here…",
-	description = "Pick a Pi pane on an SSH host and resume it here",
-	category = "Agents",
-	args = { host = "string?", dry_run = "boolean?", fresh = "boolean?", keep_source = "boolean?" },
-	run = function(ctx, args) return transfer_pi_session(ctx, args, true) end,
+	args = {prompt="object?"},
+	run = function(ctx, args)
+		if args and args.prompt then
+			-- Rex revision 41 reports a CLI script invocation as "api".
+			if (ctx.origin ~= "script" and ctx.origin ~= "api") or (ctx.server and ctx.server ~= "") or not ctx.block_id then
+				fail("A transfer prompt requires a local worker pane")
+			end
+			if args.prompt.kind == "execute" then
+				return open_worker(ctx, {approved=args.prompt.id})
+			end
+			if args.prompt.kind == "fallback" then
+				return open_worker(ctx, {source=args.prompt.source})
+			end
+			return ask(args.prompt)
+		end
+		-- new_layer follows ctx.server. Never start the transfer worker or
+		-- disclose the local host selection inside a remote window.
+		if (ctx.server and ctx.server ~= "") or not ctx.session_id then
+			fail("Open the palette in a local Rex window, then choose the source machine")
+		end
+		local machines = {{id="local", title="This machine"}}
+		for _, label in ipairs(rex.servers()) do
+			if label ~= "local" then table.insert(machines, {id=label, title=label}) end
+		end
+		local source, reason = rex.ui.pick({title="Move from which machine?", placeholder="Filter machines", items=machines})
+		if not source and reason ~= "unsupported" and reason ~= "no_client" then return end
+		if not source then return open_worker(ctx) end
+		local cli = rex_cli_path()
+		local command = {cli, "--timeout", "6m", "do", "--session", ctx.session_id}
+		if ctx.block_id then
+			table.insert(command, "--block")
+			table.insert(command, ctx.block_id)
+		end
+		table.insert(command, WORKER_SCRIPT)
+		table.insert(command, "--args")
+		table.insert(command, rex.json.encode({source=source}))
+		local process, err = rex.exec.start(command, {
+			detach=true, stdout=false, stderr=false,
+			env={REX_TRANSFER_NATIVE="1", REX_TRANSFER_KEYS=false, REX_BIN_DIR=cli:match("^(.+)/rex$")},
+		})
+		if not process then fail("Cannot start the picker: " .. tostring(err)) end
+	end,
 })

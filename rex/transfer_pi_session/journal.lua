@@ -4,7 +4,7 @@
 
 local M = {}
 
-M.JOURNAL_VERSION = 2
+M.JOURNAL_VERSION = 3
 
 local function state_home()
 	local xdg = os.getenv("XDG_STATE_HOME")
@@ -27,6 +27,13 @@ function M.real_fs()
 		end
 	end
 
+	-- A crash between requesting the window and journalling its ID is
+	-- ambiguous. Keep the claim on disk rather than launching a second Pi.
+	function fs.claim(path)
+		local result = rex.exec({"mkdir", "-m", "700", path})
+		assert(result and result.ok, "Launch already attempted; inspect the destination before retrying")
+	end
+
 	function fs.read(path)
 		local file = io.open(path, "r")
 		if not file then
@@ -43,8 +50,8 @@ function M.real_fs()
 		if not file then
 			error("can't write " .. tmp .. ": " .. tostring(err), 0)
 		end
-		file:write(text)
-		file:close()
+		assert(file:write(text))
+		assert(file:close())
 		local ok, rename_err = os.rename(tmp, path)
 		if not ok then
 			error("can't rename " .. tmp .. ": " .. tostring(rename_err), 0)
@@ -117,6 +124,10 @@ function M.new(fs, json, now, dir)
 		return journal
 	end
 
+	function J.claim_launch(journal)
+		if fs.claim then fs.claim(path_of(journal.plan.transfer_id) .. ".launch") end
+	end
+
 	---Records a step's status and saves. `output` replaces the step's stored output when given.
 	---@param journal TransferJournal
 	---@param step_name string
@@ -150,7 +161,7 @@ function M.new(fs, json, now, dir)
 			local journal = transfer_id and J.load(transfer_id)
 			if
 				journal
-				and journal.status ~= "done"
+				and (journal.status == "running" or journal.status == "failed")
 				and journal.plan.session.id == session_id
 				and journal.plan.session.block_id == block_id
 				and journal.plan.target.label == target_label

@@ -70,14 +70,10 @@ test("shell.parse_key_values keeps '=' inside values and skips noise", function(
 	equal(info.noise, nil)
 end)
 
-test("path_map moves paths under the source home", function()
-	equal(path_map.map_path_to_target("/Users/me/src/app", "/Users/me", "/home/dev"), "/home/dev/src/app")
-	equal(path_map.map_path_to_target("/Users/me", "/Users/me/", "/home/dev"), "/home/dev")
-end)
-
-test("path_map leaves other paths, including look-alike prefixes", function()
-	equal(path_map.map_path_to_target("/tmp/x", "/Users/me", "/home/dev"), "/tmp/x")
-	equal(path_map.map_path_to_target("/Users/meow/x", "/Users/me", "/home/dev"), "/Users/meow/x")
+test("reject home and traversal before inspection", function()
+	raises(function() path_map.absolute("/home/dev/", "/home/dev") end, "home")
+	raises(function() path_map.absolute("~/dev/../x", "/home/dev") end, "home")
+	equal(path_map.absolute("~/dev/a b", "/home/dev"), "/home/dev/dev/a b")
 end)
 
 test("path_map.join_prefix handles git's trailing slash", function()
@@ -91,11 +87,6 @@ test("ssh endpoints parse with and without user, port and socket", function()
 	equal(with_port.dest, "dev@box")
 	equal(with_port.port, 2222)
 	equal(ssh_transport.parse_ssh_endpoint("https://box.ts.net"), nil)
-end)
-
-test("git_url includes the port", function()
-	local host = { is_local = false, ssh = { dest = "dev@box", port = 2222 } }
-	equal(ssh_transport.git_url(host, "/home/dev/app"), "ssh://dev@box:2222/home/dev/app")
 end)
 
 test("pi is at rest when idle, done or error, and not while working or blocked", function()
@@ -345,7 +336,6 @@ local function fake_ports()
 		end,
 		compare_versions = pi_agent.compare_versions,
 		is_at_rest = pi_agent.is_at_rest,
-		is_running = pi_agent.is_running,
 		transcript_size = function()
 			return ports.transcript_bytes
 		end,
@@ -377,17 +367,14 @@ local function fake_ports()
 			table.insert(ports.calls, "run_in_new_window")
 			return { session_id = "session:t", window_id = "window:t", block_id = "block:t" }
 		end,
-		show_session_in_app = function()
-			return true
-		end,
 		close_block = function()
 			table.insert(ports.calls, "close_block")
 		end,
 	}
 	ports.transport = {
 		parse_ssh_endpoint = ssh_transport.parse_ssh_endpoint,
-		must_run_script = function()
-			return "home=/home/dev\nname=box\n"
+		must_run_script = function(_, script)
+			return script:match("DIR='([^']+)'") or script:match("BASE='([^']+)'") or "home=/home/dev\nname=box\nplatform=Linux\n"
 		end,
 		run_script = function()
 			return { ok = true, stdout = "", stderr = "" }
@@ -407,8 +394,8 @@ local function fake_ports()
 		inspect_source = function()
 			return { kind = "git", root = "/Users/me/src/app", prefix = "pkg/", head = "abcdef1234567890", branch = "main" }
 		end,
-		check_target = function()
-			return ports.target_problems or {}
+		preview = function()
+			return {action="Move", lines={}}
 		end,
 		is_snapshot_current = function(_, _, snapshot)
 			return snapshot ~= nil
@@ -451,16 +438,26 @@ local function fake_env()
 	}
 end
 
-local PLAN_INPUT = { block_id = "block:1", session_id = "session:1", target_label = "box" }
+local PLAN_INPUT = {block_id="block:1", target_label="box"}
+local function planned(ports, env, input)
+	local here = {label="local", name=env.hostname, platform="Darwin", home=env.home, is_local=true}
+	local other = plan_module.resolve_remote(ports, input.target_label)
+	local plan = plan_module.build_plan(ports, env, {
+		source=input.remote_source and other or here, target=input.remote_source and here or other,
+		block_id=input.block_id,
+	})
+	plan_module.destination(ports, plan, input.root)
+	return plan
+end
 
 test("plan maps the repository and cwd under the target's home", function()
-	local plan = plan_module.build_plan(fake_ports(), fake_env(), PLAN_INPUT)
+	local plan = planned(fake_ports(), fake_env(), PLAN_INPUT)
 	equal(plan.target_root, "/home/dev/src/app")
 	equal(plan.target_cwd, "/home/dev/src/app/pkg")
 	equal(plan.target.ssh.dest, "dev@box")
-	equal(plan.transfer_id, "20260101T000000Z-01a208e2")
-	equal(plan.ref, "refs/pi-transfer/20260101T000000Z-01a208e2")
-	equal(plan.target_transcript, "/home/dev/.local/state/pi-transfer/transcripts/20260101T000000Z-01a208e2.jsonl")
+	equal(plan.transfer_id, "20260101T000000Z")
+	equal(plan.ref, "refs/pi-transfer/20260101T000000Z")
+	equal(plan.target_transcript, "/home/dev/.local/state/pi-transfer/transcripts/20260101T000000Z.jsonl")
 	equal(plan.session_label, "app")
 	equal(plan.keep_source, false)
 end)
@@ -471,20 +468,20 @@ test("plan refuses a stale sidecar", function()
 		return { foreground_pid = 7, exited = false }
 	end
 	raises(function()
-		plan_module.build_plan(ports, fake_env(), PLAN_INPUT)
+		planned(ports, fake_env(), PLAN_INPUT)
 	end, "not the foreground program")
 end)
 
 test("plan refuses an unknown host and a host without ssh", function()
 	raises(function()
-		plan_module.build_plan(fake_ports(), fake_env(), { block_id = "block:1", target_label = "nope" })
+		planned(fake_ports(), fake_env(), { block_id = "block:1", target_label = "nope" })
 	end, "no Rex host labeled")
 	local ports = fake_ports()
 	ports.rex.find_host = function()
 		return { label = "box", endpoints = { "https://box.ts.net" } }
 	end
 	raises(function()
-		plan_module.build_plan(ports, fake_env(), PLAN_INPUT)
+		planned(ports, fake_env(), PLAN_INPUT)
 	end, "no ssh:// endpoint")
 end)
 
@@ -494,33 +491,32 @@ test("plan refuses a newer session file format", function()
 		return { id = "01a208e2-ab8b", version = 4 }
 	end
 	raises(function()
-		plan_module.build_plan(ports, fake_env(), PLAN_INPUT)
-	end, "newer than this extension understands")
+		planned(ports, fake_env(), PLAN_INPUT)
+	end, "Unsupported Pi session version")
 end)
 
-test("plan reports every problem at once: old pi and a dirty target", function()
+test("plan refuses an older destination Pi", function()
 	local ports = fake_ports()
 	ports.agent.probe_pi_installation = function(_, host)
 		return { path = "/bin/pi", version = host.is_local and "1.6.0" or "1.5.0" }
 	end
-	ports.target_problems = { "box:/home/dev/src/app has uncommitted changes" }
 	raises(function()
-		plan_module.build_plan(ports, fake_env(), PLAN_INPUT)
-	end, "older than 1.6.0.*uncommitted changes")
+		planned(ports, fake_env(), PLAN_INPUT)
+	end, "older than source 1.6.0")
 end)
 
-test("plan warns, without failing, when the target's pi is newer", function()
+test("plan accepts newer destination Pi", function()
 	local ports = fake_ports()
 	ports.agent.probe_pi_installation = function(_, host)
 		return { path = "/bin/pi", version = host.is_local and "1.6.0" or "1.7.0" }
 	end
-	local plan = plan_module.build_plan(ports, fake_env(), PLAN_INPUT)
-	equal(#plan.warnings, 1)
+	local plan = planned(ports, fake_env(), PLAN_INPUT)
+	equal(plan.target_pi_path, "/bin/pi")
 end)
 
 local function run_transfer(ports, plan_overrides)
 	local store = new_store()
-	local plan = plan_module.build_plan(ports, fake_env(), PLAN_INPUT)
+	local plan = planned(ports, fake_env(), PLAN_INPUT)
 	for key, value in pairs(plan_overrides or {}) do
 		plan[key] = value
 	end
@@ -556,7 +552,7 @@ test("an older plan cannot launch an unchecked Pi executable", function()
 	local ok, failed_step, err = run_transfer(ports, { target_pi_path = false })
 	equal(ok, false)
 	equal(failed_step, "start_agent")
-	equal(err:find("fresh=true", 1, true) ~= nil, true)
+	assert(err:find("Missing verified Pi executable", 1, true))
 	equal(ports.launch_command, nil)
 end)
 
@@ -595,7 +591,7 @@ test("a rerun refuses to replace an unknown or exited target", function()
 		return { exited = ports.target_exited, exit_code = ports.target_exited and 1 or nil }
 	end
 	local store = new_store()
-	local journal = store.create(plan_module.build_plan(ports, fake_env(), PLAN_INPUT))
+	local journal = store.create(planned(ports, fake_env(), PLAN_INPUT))
 	local steps = steps_module.build_steps(ports, fake_env())
 	local ok, failed_step = runner.run_steps(steps, journal, store, function() end)
 	equal(ok, false)
@@ -609,8 +605,8 @@ test("a rerun refuses to replace an unknown or exited target", function()
 	ports.calls = {}
 	local resumed_ok, _, resumed_err = runner.run_steps(steps, journal, store, function() end)
 	equal(resumed_ok, false)
-	equal(resumed_err:find("Previous target changed", 1, true) ~= nil, true)
-	equal(table.concat(ports.calls, ","), "ship,restore")
+	assert(resumed_err:find("Previous target changed", 1, true), resumed_err)
+	equal(#ports.calls, 0)
 	equal(journal.outputs.start_agent.block_id, "block:t")
 end)
 
@@ -621,10 +617,13 @@ test("keep_source never closes the source", function()
 	equal(journal.outputs.handover.closed, false)
 end)
 
-test("paths outside home need a deliberate root", function()
-	raises(function() path_map.destination("/home/abc/app", "/home/a", "/Users/a") end, "explicit")
-	equal(path_map.destination("/opt/app", "/home/a", "/Users/a", "~/code/app"), "/Users/a/code/app")
-	raises(function() path_map.destination("/home/a/app", "/home/a", "/Users/a", "/tmp/../x") end, "safe")
+test("outside-home and conversation-only imports stay under Rex Imports", function()
+	local plan = planned(fake_ports(), fake_env(), PLAN_INPUT)
+	plan.workspace.root = "/Users/meow/cage"
+	equal(path_map.suggest(plan), "/home/dev/Rex Imports/cage")
+	plan.workspace = nil
+	plan.session_label = "../cosmic/oasis"
+	equal(path_map.suggest(plan), "/home/dev/Rex Imports/cosmic-oasis")
 end)
 
 test("SSH rejects flags and invalid ports", function()
@@ -634,18 +633,59 @@ test("SSH rejects flags and invalid ports", function()
 end)
 
 test("pull preserves the workspace suffix under an edited root", function()
-	local plan = plan_module.build_plan(fake_ports(), fake_env(), {
-		block_id = "block:1", target_label = "box", pull = true, root = "~/other",
+	local plan = planned(fake_ports(), fake_env(), {
+		block_id = "block:1", target_label = "box", remote_source = true, root = "~/other",
 	})
 	equal(plan.source.label, "box")
 	equal(plan.target.is_local, true)
 	equal(plan.target_cwd, "/Users/me/other/pkg")
 end)
 
+test("home Enter previews conversation only without inspecting projects", function()
+	local ports = fake_ports()
+	local locate = ports.agent.locate_session
+	ports.agent.locate_session = function(block)
+		local session = locate(block)
+		session.cwd = "/Users/me"
+		return session
+	end
+	ports.workspaces.git.inspect_source = function() error("Inspected home") end
+	local prompt = require("worker_prompt")
+	local input = prompt.input
+	prompt.input = function(_, optional) assert(optional); return "" end
+	local ok, plan = pcall(planned, ports, fake_env(), PLAN_INPUT)
+	prompt.input = input
+	assert(ok, plan)
+	equal(plan.workspace, nil)
+	equal(plan.target_cwd, "/home/dev/Rex Imports/app")
+	assert(plan.note:find("No project files moved", 1, true))
+end)
+
+test("only the chosen machine is queried; back resets selection", function()
+	local prompt, selection = require("worker_prompt"), require("selection")
+	local ports = fake_ports()
+	local here = {is_local=true, name="local", label="local"}
+	local seen, answers = {}, {"box", "local", "box"}
+	local pick, servers = prompt.pick, rex.servers
+	rex.servers = function() return {"box","elsewhere"} end
+	prompt.pick = function() return table.remove(answers, 1) end
+	ports.agent.candidates = function(host)
+		table.insert(seen, host.label)
+		return {}
+	end
+	ports.rex.pick_source = function(host) return host.is_local and "block:1" or "back" end
+	local ok, first = pcall(selection.choose, here, ports, plan_module.resolve_remote)
+	prompt.pick, rex.servers = pick, servers
+	assert(ok, first)
+	equal(table.concat(seen, ","), "box,local")
+	equal(first.source, here)
+	equal(first.target.label, "box")
+end)
+
 test("busy sources fail at preflight", function()
 	local ports = fake_ports()
 	ports.source_status = { { effective_app = "pi", state = "working" } }
-	raises(function() run_transfer(ports) end, "busy")
+	raises(function() run_transfer(ports) end, "Pi is still working on mbp")
 end)
 
 test("a pi that exits on the target fails verification and leaves the source alone", function()

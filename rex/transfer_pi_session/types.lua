@@ -6,6 +6,7 @@
 ---@field label string          host label from `rex hosts`, or "local"
 ---@field is_local boolean      true for the machine the worker runs on
 ---@field name string           short hostname, for messages
+---@field platform string
 ---@field home string           the account's home directory there
 ---@field ssh TransferSsh?      nil for the local host
 
@@ -30,28 +31,26 @@
 ---@field prefix string         cwd relative to root, "" or "sub/dir/"
 ---@field head string?          git: HEAD commit
 ---@field branch string?        git: branch name, nil when detached
----@field origin string?        git: origin URL
----@field common_dir string?    git: absolute common dir when root is a linked worktree
 
 ---Everything decided before anything changes. Stored in the journal; never recomputed on resume.
 ---@class TransferPlan
----@field version integer
 ---@field transfer_id string
 ---@field created_at string
 ---@field source TransferHost
 ---@field target TransferHost
 ---@field session AgentSession
----@field workspace TransferWorkspace
+---@field workspace TransferWorkspace?
 ---@field target_root string
 ---@field target_cwd string
----@field target_common_dir string?   git: where the target's shared repository would be
+---@field git_preview table?  approved checkout fingerprint and projected Git trees
 ---@field target_transcript string    where the transcript copy lands on the target
----@field target_pi_path string?      executable checked on the target; absent in older plans
+---@field target_pi_path string       executable checked on the target
 ---@field ref string                  git ref naming this transfer's snapshot on both sides
 ---@field session_label string        label for the Rex session on the target
 ---@field keep_source boolean
 ---@field note string                 what the resumed agent is told about the move
----@field warnings string[]
+---@field warnings string[]?
+---@field notice string?
 
 ---One unit of work. `done` probes the world so a rerun resumes; `run` returns the step's output.
 ---@class TransferStep
@@ -62,7 +61,7 @@
 
 ---@class TransferJournal
 ---@field version integer
----@field status "running"|"failed"|"done"
+---@field status "running"|"failed"|"done"|"abandoned"
 ---@field plan TransferPlan
 ---@field steps table<string, { status: string, at: string, error: string? }>
 ---@field outputs table<string, table>

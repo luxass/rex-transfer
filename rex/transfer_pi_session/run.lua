@@ -1,16 +1,4 @@
--- The transfer worker, a `rex do` script. The transfer_pi_session action starts
--- it in a floating pane; it can also be run by hand from any Rex terminal on the
--- initiating machine:
---
---   rex do ~/.config/rex/transfer_pi_session/run.lua block_id=<pi pane> host=<label>
---
---   dry_run=true      print the plan and stop
---   keep_source=true  leave the source pane open
---   fresh=true        start over instead of resuming an unfinished transfer
---
--- Running it again after a failure resumes: finished steps are skipped.
--- `rex do` resolves require() beside this script, hence the undotted names.
-
+-- The palette can preselect a pane. Recheck its identity in the worker.
 local journal_module = require("journal")
 local plan_module = require("plan")
 local runner = require("runner")
@@ -48,80 +36,84 @@ local env = {
 	end,
 }
 
-local function stop_with_error(message)
-	print("Error: " .. message)
-	rex.stop(1)
-end
-
+local native = os.getenv("REX_TRANSFER_NATIVE") == "1"
 local function main()
-	local args = rex.args
-	local pull = args.pull == true
-	local remote = plan_module.resolve_remote(ports, assert(args.host, "host is required"))
-	local source = pull and remote or { is_local = true, label = "local", home = env.home }
-	local target_label = pull and "local" or remote.label
-	local block_id = args.block_id
-	if pull and not block_id then
-		block_id = ports.rex.pick_source(remote, ports.agent.candidates(remote))
-		if not block_id then return end
+	for key, value in pairs(rex.args) do
+		assert((key == "source" or key == "approved") and type(value) == "string", "Invalid transfer argument")
 	end
-	if type(block_id) ~= "string" or type(target_label) ~= "string" then
-		stop_with_error("usage: rex do run.lua block_id=<pi pane> host=<rex host label>")
-	end
-
-	local session, locate_err = ports.agent.locate_session(block_id, source)
-	if not session then
-		stop_with_error(locate_err)
-	end
-
+	-- A CLI script can run locally while rex.call targets another server (-S).
+	-- Never mix local filesystem access with another server's pane identities.
+	local bin = os.getenv("REX_BIN_DIR")
+	local info = rex.exec({bin and (bin .. "/rex") or "rex", "whoami", "--json"}, {timeout=5})
+	local identity = info and info.ok and rex.json.decode(info.stdout)
+	assert(identity and identity.instance_id and identity.instance_id == rex.call("server.status").instance_id,
+		"Start the transfer on the Rex host running this worker")
+	local here = {label="local", name=env.hostname, home=env.home, platform=env.platform, is_local=true}
 	local journal_store = journal_module.new(journal_module.real_fs(), rex.json, env.now)
-	local journal = not args.fresh and journal_store.find_resumable(session.id, block_id, target_label, source.label) or nil
-
-	if journal then
-		local saved = pull and journal.plan.source or journal.plan.target
-		if saved.home ~= remote.home or saved.ssh.dest ~= remote.ssh.dest or saved.ssh.port ~= remote.ssh.port then
-			stop_with_error("SSH endpoint changed; review and use fresh=true")
-		end
-		print("Resuming transfer " .. journal.plan.transfer_id .. " (fresh=true starts over)")
+	local selection, journal
+	if rex.args.approved then
+		assert(not native and not rex.args.source and rex.args.approved:match("^%d+T%d+Z%-%x+$"), "Invalid plan ID")
+		journal = assert(journal_store.load(rex.args.approved), "Missing transfer plan")
+		assert((journal.status == "running" or journal.status == "failed") and journal.plan.transfer_id == rex.args.approved, "Transfer is no longer active")
+		local plan = journal.plan
+		selection = {
+			source=plan.source.is_local and here or plan_module.resolve_remote(ports, plan.source.label),
+			target=plan.target.is_local and here or plan_module.resolve_remote(ports, plan.target.label),
+			block_id=plan.session.block_id,
+		}
 	else
-		local planned, plan = pcall(plan_module.build_plan, ports, env, {
-			block_id = block_id,
-			session_id = session.rex_session_id or rex.session_id,
-			remote = remote,
-			pull = pull,
-			root = args.root,
-			interactive = not args.dry_run and not args.confirm,
-			target_label = target_label,
-			keep_source = args.keep_source == true,
-		})
-		if not planned then
-			stop_with_error(tostring(plan))
+		selection = require("selection").choose(here, ports, plan_module.resolve_remote, rex.args)
+	end
+	if not selection then return end
+	local source, target, block_id = selection.source, selection.target, selection.block_id
+	assert(source.is_local ~= target.is_local, "Exactly one host must be local")
+	local session, locate_err = ports.agent.locate_session(block_id, source)
+	if not session then error(locate_err, 0) end
+	journal = journal or journal_store.find_resumable(session.id, block_id, target.label, source.label)
+	if journal then
+		local plan = journal.plan
+		assert(session.id == plan.session.id and session.pid == plan.session.pid, "Selected Pi session changed")
+		assert(plan.source.is_local == source.is_local and plan.target.is_local == target.is_local,
+			"Cannot resume on a different pair of machines")
+		for _, host in ipairs({source, target}) do
+			local previous = host == source and plan.source or plan.target
+			assert(previous.home == host.home and previous.name == host.name and
+				(host.is_local or (previous.ssh.dest == host.ssh.dest and previous.ssh.port == host.ssh.port)),
+				"Endpoint changed since preview")
 		end
-		journal = { plan = plan }
+		if journal.steps.start_agent and not journal.outputs.start_agent then
+			error("Previous launch outcome unknown. Inspect the destination before starting again.", 0)
+		end
+		if not rex.args.approved and not journal.steps.start_agent then
+			local decision = require("worker_prompt").pick({
+				title="Unfinished transfer · " .. plan.session_label,
+				items={
+					{id="resume", title="Review previous move", subtitle=plan.target_root},
+					{id="discard", title="Forget this plan and stop", subtitle="Leaves both checkouts unchanged. Start again from the palette."},
+					{id="cancel", title="Cancel"},
+				},
+			})
+			if decision == "discard" then
+				journal_store.set_status(journal, "abandoned")
+				return
+			end
+			if decision ~= "resume" then return end
+			print("Resuming transfer " .. plan.transfer_id)
+		end
+		if not rex.args.approved and not plan_module.confirm(ports, plan, true) then return end
+	else
+		local plan = plan_module.build_plan(ports, env, selection)
+		if not plan_module.confirm(ports, plan) then return end
+		journal = journal_store.create(plan)
 	end
-	local preview = journal.plan
-	for _, line in ipairs(plan_module.describe_plan(preview)) do print(line) end
-	print("Includes the transcript and untracked files. Review sensitive data and destination permissions.")
-	if args.dry_run then return end
-	if args.confirm ~= true then
-		local choice = rex.ui.pick({
-			title = "Transfer conversation and workspace?",
-			items = {
-				{ id = "cancel", title = "Cancel" },
-				{ id = "yes", title = preview.source.label .. " → " .. preview.target.label,
-				  subtitle = preview.target_root },
-			},
-		})
-		if choice ~= "yes" then return end
-	end
-	if not journal.outputs then
-		journal = journal_store.create(preview)
-	elseif journal.steps.start_agent and not journal.outputs.start_agent then
-		stop_with_error("Previous launch outcome unknown. Inspect the destination before retrying with fresh=true.")
-	end
-	print("")
 
+	if native then
+		local opened, message = rex.invoke("transfer_pi_session", {prompt={kind="execute", id=journal.plan.transfer_id}})
+		assert(opened, message)
+		return
+	end
 	local ok, failed_step = runner.run_steps(
-		steps_module.build_steps(ports, env),
+		steps_module.build_steps(ports, env, journal.plan),
 		journal,
 		journal_store,
 		function(event, step, message)
@@ -144,14 +136,23 @@ local function main()
 	end
 
 	print("")
-	print("Transferred to " .. plan.target.label .. ":" .. plan.target_cwd)
+	print("Transferred to " .. plan.target.name .. ":" .. plan.target_cwd)
 	local handover = journal.outputs.handover or {}
-	if not handover.shown then
-		print('Open the "' .. plan.session_label .. '" session on ' .. plan.target.label .. " to continue.")
-	end
+	print('Open the "' .. plan.session_label .. '" session on ' .. plan.target.name .. " to continue.")
 	if not handover.closed then
 		print("The source pane was left open.")
 	end
 end
 
-main()
+if native then
+	local ok, message = pcall(main)
+	if not ok then
+		local reason = tostring(message):gsub("^.-%.lua:%d+: ", ""):gsub("%c", " ")
+		rex.invoke("transfer_pi_session", {prompt={kind="pick", spec={
+			title=reason:sub(1,160),
+			items={{id="close", title="Close", subtitle=reason:sub(161,460)}},
+		}}})
+	end
+else
+	main()
+end

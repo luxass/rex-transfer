@@ -1,15 +1,24 @@
-# Verification
+# Verify a checkout
 
-From the repository root, with an authorized standard Cage slot and no personal sessions selected for transfer:
+From the repository root in fish:
 
 ```fish
-cd rex/transfer_pi_session
-rex do tests/run.lua
-tests/e2e.sh devbox-1
+rex config check "$PWD/rex/transfer_pi_session/init.lua"
+rex do rex/transfer_pi_session/tests/run.lua
+rex do rex/transfer_pi_session/tests/git.lua
 ```
 
-The live command requires Python 3, noninteractive SSH/SFTP, rsync and Git on both machines. It uses a signed commit if your Git configuration enables signing. Approve your signer normally. The default uses offline synthetic history and actual Pi forks. Only when specifically authorized, append `--one-request` for one model-generated marker reply. No other model call is needed.
+The Git checks use real disposable repositories and a local transport. They cover clean and dirty checkout reuse, branch changes, ahead and behind histories, conflicts, destination races and preservation of staged files.
 
-The harness starts fresh Rex sessions, records IDs, stages the candidate Pi extension under unique private home directories and substitutes isolated paths for the journal, sessions and transcript copies. It checks symlink refusal, text and binary digests, excludes dummy secrets and dependencies, edits the remote copy and pulls it back. The Git trial verifies preview/cancellation, recovery after a controlled interruption following the snapshot, branch, contents, staging, remote discovery, retained source, refusal of an occupied root and verified handover to another root. It does not install any global package. Cleanup checks session IDs and labels and per-directory ownership markers. After an interrupted harness inspect the exact printed IDs and roots; never delete all sessions created since a timestamp.
+## Live acceptance
 
-The command exercises the worker and picker data, not a human click in the app. For manual acceptance use a disposable saved conversation. Open the local palette, select **Bring Pi Session Here…**, pick the trial guest, verify the displayed pane and edited root, and cancel. Check nothing started. Repeat and confirm, check the relocation note, then send back with **Transfer Pi Session to Host…**. Do not use a personal session. Repeat after a clean tagged install before migrating dots.
+Only run against a disposable, approved guest. The example harness expects a configured Rex label with an agent SSH account, a matching guest home and a local Git identity. It creates private directories, synthetic history and disposable Rex sessions on both hosts. It does not need a model request or change installed extensions.
+
+```fish
+rex/transfer_pi_session/tests/e2e.sh devbox-1
+rex/transfer_pi_session/tests/e2e.sh devbox-2 --home-only
+```
+
+The full run checks plain files, Git send and retrieval, interrupted transfer recovery, edited destinations, conflicts, a home-started Pi with a selected project, local edit preservation, and conversation-only import. The harness routes the preview to its own trial paths. Cleanup checks labels, IDs and ownership markers. After interruption inspect only those exact trial IDs and paths.
+
+For manual acceptance, use a disposable saved conversation. In a local window, open **Transfer Pi Session…**, choose the machine, go back, then select the pane. Check the destination, edit it and cancel. Verify no destination was created. Repeat and confirm. Check the note, idle fork, and that unrelated panes stayed open. In a remote window, verify a local worker is not opened on the guest. Independently check host lists and SSH access; a missing command is not access control.

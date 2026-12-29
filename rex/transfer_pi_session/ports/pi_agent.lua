@@ -1,7 +1,6 @@
 -- Agent port for pi: everything this extension assumes about pi. Its session file
 -- format, its command line, its program status reports, and the sidecar its
 -- extension writes. When pi changes one of these, the fix belongs here.
--- Checked against pi 1.6.0 (docs: session-format.md, sessions.md, terminal-setup.md).
 
 local shell = require("shell")
 local pi_sidecar = require("pi_sidecar")
@@ -10,7 +9,7 @@ local transport = require("ports.ssh_transport")
 local M = {}
 
 function M.candidates(host)
-	return pi_sidecar.remote_records(host, transport)
+	return pi_sidecar.records(host, transport)
 end
 
 local function absolute(path)
@@ -32,21 +31,13 @@ local AT_REST_STATES = { idle = true, done = true, error = true }
 ---@return AgentSession? session
 ---@return string? err
 function M.locate_session(block_id, host)
-	local sidecar, err
-	if host and not host.is_local then
-		sidecar = pi_sidecar.remote_records(host, transport, block_id)[1]
-		err = "no matching Pi sidecar on " .. host.label
-	else
-		sidecar, err = pi_sidecar.read_sidecar(block_id)
-	end
+	local sidecar = pi_sidecar.records(host, transport, block_id)[1]
 	if not sidecar then
-		return nil, err .. ". Is pi running in this pane with the rex-transfer extension loaded? Run /reload in pi."
+		return nil, "No Pi session metadata for this pane on " .. host.label .. ". Check the recording extension."
 	end
+	if not sidecar.rex_session then require("ports.rex_port").resolve_panes(host, {sidecar}) end
 	if type(sidecar.session_file) ~= "string" or sidecar.session_file == "" then
 		return nil, "this pi session is ephemeral (--no-session), so there is nothing to transfer"
-	end
-	if not sidecar.rex_session then
-		sidecar.rex_session = require("ports.rex_port").session_for_block(host, block_id)
 	end
 	if not absolute(sidecar.cwd) or not absolute(sidecar.session_file)
 		or not sidecar.session_file:match("%.jsonl$") or type(sidecar.session_id) ~= "string"
@@ -115,13 +106,6 @@ function M.is_at_rest(records)
 		return false, "unknown"
 	end
 	return AT_REST_STATES[record.state] == true, record.state
-end
-
----Whether pi has started in a pane: it reports a status as soon as it is up.
----@param records table[]?
----@return boolean
-function M.is_running(records)
-	return pi_record(records) ~= nil
 end
 
 ---Finds pi using dot's PATH order, even when SSH skips shell setup.

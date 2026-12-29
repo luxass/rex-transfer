@@ -6,11 +6,10 @@
 --     -> restore_workspace -> start_agent -> verify_agent -> handover -> cleanup
 
 local shell = require("shell")
+local paths = require("path_map")
 
 local M = {}
 
-local QUIESCE_TIMEOUT_SECONDS = 600
-local QUIESCE_POLL_SECONDS = 2
 local VERIFY_TIMEOUT_SECONDS = 90
 local VERIFY_POLL_SECONDS = 1
 
@@ -21,7 +20,7 @@ end
 ---@param ports table  { rex, transport, agent, workspaces }
 ---@param env table    { sleep(seconds), log(message) }
 ---@return TransferStep[]
-function M.build_steps(ports, env)
+function M.build_steps(ports, env, move)
 	local rex_port, transport, agent = ports.rex, ports.transport, ports.agent
 
 	local function workspace_of(plan)
@@ -54,7 +53,7 @@ function M.build_steps(ports, env)
 	end
 
 	local function verified(plan, started)
-		if not agent.is_running(rex_port.program_status(plan.target, started.session_id, started.block_id)) then return false end
+		if not agent.is_at_rest(rex_port.program_status(plan.target, started.session_id, started.block_id)) then return false end
 		local session = agent.locate_session(started.block_id, plan.target)
 		local process = rex_port.terminal_process(plan.target, started.session_id, started.block_id)
 		return session and session.id ~= plan.session.id and session.cwd == plan.target_cwd
@@ -73,22 +72,8 @@ function M.build_steps(ports, env)
 			return source_unchanged(plan, out.quiesce)
 		end,
 		run = function(plan, out)
-			if out.quiesce then fail("Source changed during transfer; review it and use fresh=true") end
-			local waited = 0
-			while true do
-				local at_rest, state = source_at_rest(plan)
-				if at_rest then
-					break
-				end
-				if waited >= QUIESCE_TIMEOUT_SECONDS then
-					fail("pi is still " .. state .. " after " .. QUIESCE_TIMEOUT_SECONDS .. "s; try again when it is at rest")
-				end
-				if waited == 0 then
-					env.log("pi is " .. state .. "; waiting for it to finish (Ctrl-C to cancel)")
-				end
-				env.sleep(QUIESCE_POLL_SECONDS)
-				waited = waited + QUIESCE_POLL_SECONDS
-			end
+			if out.quiesce then fail("Source changed during transfer; review it before starting again") end
+			if not source_at_rest(plan) then fail("Pi became busy; wait until it is idle") end
 			local bytes = agent.transcript_size(plan.session.file, plan.source)
 			local digest = transport.file_sha256(plan.source, plan.session.file)
 			if not bytes or not digest then
@@ -107,7 +92,8 @@ function M.build_steps(ports, env)
 		done = function(plan, out)
 			return workspace_of(plan).is_snapshot_current(transport, plan, out.snapshot_workspace)
 		end,
-		run = function(plan)
+		run = function(plan, out)
+			if out.snapshot_workspace then fail("Workspace changed since capture; do not resume this snapshot") end
 			return workspace_of(plan).snapshot(transport, plan)
 		end,
 	})
@@ -156,9 +142,18 @@ chmod 700 "$dir"
 		name = "restore_workspace",
 		title = "Restore the working tree on the target",
 		done = function(plan, out)
+			if not plan.workspace then
+				if not out.restore_workspace then return false end
+				local probe = transport.run_script(plan.target, shell.script({DIR=plan.target_root}, {"DIR"},
+					'[ -d "$DIR" ] && [ ! -L "$DIR" ] && [ "$(cd -P "$DIR" && pwd)" = "$DIR" ]'))
+				assert(probe.ok, "Conversation folder missing or changed")
+				return true
+			end
 			return workspace_of(plan).is_restored(transport, plan, out.snapshot_workspace)
 		end,
 		run = function(plan, out)
+			if out.restore_workspace then fail("Destination changed after restore") end
+			if not plan.workspace then return paths.reserve(transport, plan) end
 			workspace_of(plan).restore(transport, plan, out.snapshot_workspace)
 		end,
 	})
@@ -171,7 +166,7 @@ chmod 700 "$dir"
 		end,
 		run = function(plan, out)
 			if not plan.target_pi_path then
-				fail("this transfer was planned without a target pi path; run it again with fresh=true")
+				fail("Missing verified Pi executable")
 			end
 			if out.start_agent then fail("Previous target changed; inspect it before starting a fresh transfer") end
 			if not source_unchanged(plan, out.quiesce) then fail("Source changed before Pi launch") end
@@ -232,7 +227,7 @@ chmod 700 "$dir"
 		run = function(plan, out)
 			-- With keep_source the two copies are meant to go their own ways.
 			if not plan.keep_source and (not verified(plan, out.start_agent)
-				or not workspace_of(plan).is_snapshot_current(transport, plan, out.snapshot_workspace)
+				or (plan.workspace and not workspace_of(plan).is_snapshot_current(transport, plan, out.snapshot_workspace))
 				or not source_unchanged(plan, out.quiesce)) then
 				fail(
 					"this session changed after it was captured, so the copy on "
@@ -240,14 +235,12 @@ chmod 700 "$dir"
 						.. " is behind it. Both are left running; close the one you don't want."
 				)
 			end
-			local started = out.start_agent
-			local shown = false -- Do not change the operator’s focused session.
 			local closed = false
 			if not plan.keep_source then
 				rex_port.close_block(plan.source, plan.session.rex_session_id, plan.session.block_id)
 				closed = true
 			end
-			return { shown = shown, closed = closed }
+			return { closed = closed }
 		end,
 	})
 
@@ -258,11 +251,21 @@ chmod 700 "$dir"
 			return out.cleanup ~= nil
 		end,
 		run = function(plan)
-			workspace_of(plan).cleanup(transport, plan)
+			if plan.workspace then workspace_of(plan).cleanup(transport, plan) end
 			return {}
 		end,
 	})
 
+	if move and not move.workspace then
+		local conversation = {}
+		for _, step in ipairs(steps) do
+			if step.name == "restore_workspace" then step.title = "Create the conversation folder" end
+			if step.name ~= "snapshot_workspace" and step.name ~= "ship_workspace" and step.name ~= "cleanup" then
+				table.insert(conversation, step)
+			end
+		end
+		return conversation
+	end
 	return steps
 end
 

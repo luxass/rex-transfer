@@ -1,23 +1,13 @@
--- Preflight: decides everything about a transfer, and finds every reason it
--- can't work, before anything is changed. It only reads. The result is stored in
--- the journal and reused on resume, so a transfer never changes shape midway.
-
 local path_map = require("path_map")
+local prompt = require("worker_prompt")
 local shell = require("shell")
-
 local M = {}
-
-M.PLAN_VERSION = 2
 
 local FOREGROUND_CHECK_ATTEMPTS = 6
 local FOREGROUND_CHECK_INTERVAL_SECONDS = 0.5
 
 local function fail(message)
 	error(message, 0)
-end
-
-local function basename(path)
-	return path:match("([^/]+)/*$") or path
 end
 
 ---The pane's foreground process must be the pi that wrote the sidecar. Otherwise
@@ -78,149 +68,182 @@ echo "name=$(hostname -s 2>/dev/null || hostname)"
 	end
 	target.home = info.home
 	target.platform = info.platform
-	target.name = (info.name and info.name ~= "") and info.name or label
+	target.name = (info.name and info.name ~= "" and not info.name:find("%c")) and info.name or label
+	assert(target.platform and not target.platform:find("%c"), "Cannot identify platform on " .. label)
 	return target
 end
 
-local function transfer_note(plan)
+
+local function choose_workspace(ports, source, cwd, override)
+	local git = ports.workspaces.git
+	local function inspect(path)
+		local workspace = git.inspect_source(ports.transport, source, path)
+		if workspace then
+			workspace.root = path_map.project(ports.transport, source, workspace.root)
+		end
+		return workspace
+	end
+	if cwd ~= source.home then
+		local workspace = inspect(path_map.project(ports.transport, source, cwd))
+		if workspace then return workspace end
+	end
+	local choice = override or prompt.input({
+		title = "Project on " .. source.name,
+		placeholder = "~/dev/project or Enter for conversation only",
+		confirm = "Continue",
+	}, true)
+	if not choice then rex.stop(0) end
+	if choice == "" then return nil end
+	local path = path_map.project(ports.transport, source, choice)
+	return inspect(path) or ports.workspaces.plain.inspect_source(ports.transport, source, path)
+end
+
+local function check_pi(ports, source, target, session)
+	local header, err = ports.agent.read_session_header(session.file, source)
+	if not header then fail(err) end
+	assert(header.id == session.id, "Pi session changed; pick it again")
+	assert((header.version or 0) <= ports.agent.SUPPORTED_SESSION_VERSION, "Unsupported Pi session version")
+	local records = ports.rex.program_status(source, session.rex_session_id, session.block_id)
+	local idle, state = ports.agent.is_at_rest(records)
+	if not idle then
+		local reason = state == "working" and "Pi is still working" or "Pi is busy or unavailable (" .. tostring(state) .. ")"
+		fail(reason .. " on " .. source.name .. ". Wait for Pi to finish, then try again.")
+	end
+	local from = ports.agent.probe_pi_installation(ports.transport, source)
+	local to = ports.agent.probe_pi_installation(ports.transport, target)
+	assert(from and to, "Pi must be installed on both hosts")
+	assert(ports.agent.compare_versions(to.version, from.version) >= 0,
+		"Destination Pi " .. to.version .. " is older than source " .. from.version)
+	return to.path
+end
+
+function M.build_plan(ports, env, input)
+	local source, target = input.source, input.target
+	assert(source.is_local ~= target.is_local, "Exactly one host must be local")
+	local session, err = ports.agent.locate_session(input.block_id, source)
+	if not session then fail(err) end
+	check_sidecar_is_live(ports, env, source, session)
+	local pi_path = check_pi(ports, source, target, session)
+	local label = ports.rex.session_label(session.rex_session_id, source) or "Pi"
+	local id = env.timestamp_id()
+	return {
+		transfer_id = id, created_at = env.now(), source = source, target = target,
+		session = session, session_label = label:gsub("%c", " "),
+		workspace = choose_workspace(ports, source, session.cwd),
+		target_transcript = target.home .. "/.local/state/pi-transfer/transcripts/" .. id .. ".jsonl",
+		target_pi_path = pi_path, ref = "refs/pi-transfer/" .. id, keep_source = false,
+	}
+end
+
+local function note(plan)
+	local scope = plan.workspace and ("Project " .. plan.workspace.root .. " is now " .. plan.target_root .. ".")
+		or "Conversation only. No project files moved."
 	return table.concat({
-		"This session was transferred from "
-			.. plan.source.name
-			.. " ("
-			.. plan.session.cwd
-			.. ") to "
-			.. plan.target.name
-			.. " ("
-			.. plan.target_cwd
-			.. ").",
-		"Map workspace " .. plan.workspace.root .. " to " .. plan.target_root .. " before mapping home "
-			.. plan.source.home .. " to " .. plan.target.home .. ".",
-		"Platform: " .. (plan.source.platform or "unknown") .. " → " .. (plan.target.platform or "unknown") .. ".",
-		"Uncommitted changes came along. Ignored files (such as .env or node_modules) and background processes did not.",
+		"Moved from " .. plan.source.name .. " (" .. plan.source.platform .. ") to " ..
+			plan.target.name .. " (" .. plan.target.platform .. ").",
+		"Pi started in " .. plan.session.cwd .. ". Now in " .. plan.target_cwd .. ".",
+		scope, "Earlier tool results describe the source. No processes moved. Verify local state before continuing.",
 	}, " ")
 end
 
----@param ports table  { rex, transport, agent, workspaces = { git, plain } }
----@param env table    { home, hostname, timestamp_id(), now(), sleep(seconds) }
----@param input { block_id: string, session_id: string, target_label: string, keep_source: boolean? }
----@return TransferPlan
-function M.build_plan(ports, env, input)
-	local here = { label = "local", is_local = true, home = env.home, name = env.hostname, platform = env.platform }
-	local remote = input.remote or M.resolve_remote(ports, input.target_label)
-	local source = input.pull and remote or here
-	local target = input.pull and here or remote
-
-	local session, locate_err = ports.agent.locate_session(input.block_id, source)
-	if not session then
-		fail(locate_err)
-	end
-	session.rex_session_id = session.rex_session_id or input.session_id
-	check_sidecar_is_live(ports, env, source, session)
-
-	local header, header_err = ports.agent.read_session_header(session.file, source)
-	if not header then
-		fail(header_err)
-	end
-	if header.id ~= session.id then
-		fail("the sidecar names session " .. tostring(session.id) .. " but its file holds " .. tostring(header.id))
-	end
-	if (header.version or 0) > ports.agent.SUPPORTED_SESSION_VERSION then
-		fail(
-			"session file version "
-				.. tostring(header.version)
-				.. " is newer than this extension understands ("
-				.. ports.agent.SUPPORTED_SESSION_VERSION
-				.. "); update ports/pi_agent.lua"
-		)
-	end
-
-
-	local problems, warnings = {}, {}
-	if ports.agent.is_at_rest then
-		local idle, state = ports.agent.is_at_rest(ports.rex.program_status(source, session.rex_session_id, session.block_id))
-		if not idle then fail("Pi is busy or unavailable (" .. tostring(state) .. "); wait until idle") end
-	end
-
-	local source_pi = ports.agent.probe_pi_installation(ports.transport, source)
-	local target_pi = ports.agent.probe_pi_installation(ports.transport, target)
-	local source_version = source_pi and source_pi.version
-	local target_version = target_pi and target_pi.version
-	if not target_version then
-		table.insert(problems, "pi is not installed on " .. target.label)
-	elseif source_version then
-		local order = ports.agent.compare_versions(target_version, source_version)
-		if order < 0 then
-			table.insert(
-				problems,
-				"pi on " .. target.label .. " is " .. target_version .. ", older than " .. source_version .. " here; update it first"
-			)
-		elseif order > 0 then
-			table.insert(warnings, "pi on " .. target.label .. " is newer (" .. target_version .. " vs " .. source_version .. ")")
+-- Editing the path invalidates the whole destination preview, including any
+-- branch decision. Keep source selection fixed until the operator cancels.
+function M.destination(ports, plan, edited)
+	local workspace, target = plan.workspace, plan.target
+	local root = edited and path_map.absolute(edited, target.home) or path_map.suggest(plan)
+	local alternate = path_map.available(ports.transport, target, root, workspace and "-import" or "")
+	plan.git_preview, plan.notice, plan.warnings = nil, nil, nil
+	plan.target_root = root
+	if workspace and workspace.kind == "git" then
+		local preview, reason = ports.workspaces.git.preview(ports.transport, plan)
+		if not preview and alternate ~= root then
+			plan.notice = root .. ": " .. tostring(reason)
+			plan.target_root = alternate
+			preview, reason = ports.workspaces.git.preview(ports.transport, plan)
+		end
+		if not preview then fail(reason) end
+		plan.git_preview = preview
+	else
+		plan.target_root = alternate
+		if workspace then
+			local problems = ports.workspaces.plain.check_target(ports.transport, plan)
+			if #problems > 0 then fail(table.concat(problems, "; ")) end
 		end
 	end
-
-	local workspace = ports.workspaces.git.inspect_source(ports.transport, source, session.cwd)
-		or ports.workspaces.plain.inspect_source(ports.transport, source, session.cwd)
-
-	if workspace.prefix and (workspace.prefix:sub(1,1) == "/" or workspace.prefix:find("%c")
-		or (workspace.prefix .. "/"):find("/%.%.?/")) then fail("Invalid Git workspace prefix") end
-	local transfer_id = env.timestamp_id() .. "-" .. tostring(session.id):gsub("[^%w]", ""):sub(1, 8)
-	local target_root = path_map.destination(workspace.root, source.home, target.home, input.root, input.interactive)
-
-	---@type TransferPlan
-	local plan = {
-		version = M.PLAN_VERSION,
-		transfer_id = transfer_id,
-		created_at = env.now(),
-		source = source,
-		target = target,
-		session = session,
-		workspace = workspace,
-		target_root = target_root,
-		target_cwd = path_map.join_prefix(target_root, workspace.prefix),
-		target_common_dir = workspace.common_dir
-			and path_map.map_path_to_target(workspace.common_dir, source.home, target.home),
-		target_transcript = target.home .. "/.local/state/pi-transfer/transcripts/" .. transfer_id .. ".jsonl",
-		target_pi_path = target_pi and target_pi.path,
-		ref = "refs/pi-transfer/" .. transfer_id,
-		session_label = ports.rex.session_label(session.rex_session_id, source) or basename(workspace.root),
-		keep_source = input.keep_source == true,
-		note = "",
-		warnings = warnings,
-	}
-	plan.note = transfer_note(plan)
-
-	for _, problem in ipairs(ports.workspaces[workspace.kind].check_target(ports.transport, plan)) do
-		table.insert(problems, problem)
-	end
-
-	if #problems > 0 then
-		fail("Can't transfer this session to " .. target.label .. ":\n  - " .. table.concat(problems, "\n  - "))
-	end
-	return plan
+	plan.target_cwd = path_map.join_prefix(plan.target_root, workspace and workspace.prefix)
+	plan.note = note(plan)
 end
 
----A few lines describing a plan, for the person to read before it runs.
----@param plan TransferPlan
----@return string[]
 function M.describe_plan(plan)
 	local ws = plan.workspace
 	local lines = {
-		"Transfer " .. plan.transfer_id,
-		"  session   " .. plan.session.id,
-		"  from      " .. plan.source.name .. ":" .. plan.session.cwd,
-		"  to        " .. plan.target.label .. ":" .. plan.target_cwd,
+		plan.session_label .. " · " .. plan.source.name .. " → " .. plan.target.name,
+		ws and ("Conversation + " .. ws.kind .. ": " .. ws.root) or "Conversation only · no project files",
+		"Open in " .. plan.target_cwd,
 	}
-	if ws.kind == "git" then
-		table.insert(lines, "  workspace git, " .. (ws.branch or "detached") .. " at " .. ws.head:sub(1, 10) .. " plus uncommitted changes")
-	else
-		table.insert(lines, "  workspace the whole directory, copied with rsync")
-	end
-	table.insert(lines, "  source    " .. (plan.keep_source and "kept open" or "closed once pi is running on the target"))
-	for _, warning in ipairs(plan.warnings or {}) do
-		table.insert(lines, "  warning   " .. warning)
-	end
+	if plan.notice then table.insert(lines, "Alternate folder: " .. plan.notice) end
+	if ws and ws.branch then table.insert(lines, "Source branch: " .. ws.branch) end
+	for _, warning in ipairs(plan.warnings or {}) do table.insert(lines, warning) end
+	for _, line in ipairs(plan.git_preview and plan.git_preview.lines or {}) do table.insert(lines, line) end
+	table.insert(lines, plan.keep_source and "Keep original pane open" or "Close original pane only after verifying the fork")
 	return lines
+end
+
+function M.confirm(ports, plan, resume)
+	if not resume then M.destination(ports, plan) end
+	while true do
+		local lines = M.describe_plan(plan)
+		for _, line in ipairs(lines) do print(line:gsub("%c", " ") .. "") end
+		local items = {{id="cancel", title="Cancel", subtitle=lines[2]}}
+		if plan.notice then
+			table.insert(items, {id="details", title="Why use another folder?", subtitle=plan.notice})
+		end
+		if not plan.notice and plan.git_preview and plan.git_preview.reuse then
+			table.insert(items, {id="details", title="Review Git changes", subtitle=plan.git_preview.lines[1]})
+		end
+		if not resume then
+			table.insert(items, {id="project", title="Change source project", subtitle=plan.workspace and plan.workspace.root or "Conversation only"})
+			table.insert(items, {id="edit", title="Edit destination folder", subtitle=plan.target_root})
+			table.insert(items, {id="keep", title=plan.keep_source and "Close source after verification" or "Keep source open"})
+		end
+		local action = plan.git_preview and plan.git_preview.action or "Move"
+		table.insert(items, {id="move", title=resume and "Resume verified plan" or action, subtitle=plan.target_cwd})
+		local answer = prompt.pick({title=lines[1], placeholder="Review the transfer before moving", items=items})
+		if answer == "move" then return true end
+		if answer == "details" then
+			local details = {{id="back", title="Back to preview"}}
+			for i, line in ipairs(lines) do
+				table.insert(details, {id="line-" .. i, title=line})
+			end
+			if not prompt.pick({title="Transfer details", items=details}) then return false end
+		elseif answer == "keep" then
+			plan.keep_source = not plan.keep_source
+		elseif answer == "project" then
+			local path = prompt.input({title="Project on " .. plan.source.name,
+				placeholder="~/dev/project or Enter for conversation only", confirm="Preview project"}, true)
+			if path then
+				-- The selected project may differ from the checkout where Pi started.
+				plan.workspace = choose_workspace(ports, plan.source, plan.source.home, path)
+				M.destination(ports, plan)
+			end
+		elseif answer == "edit" then
+			local edited = prompt.input({title="Destination on " .. plan.target.name, value=plan.target_root, confirm="Preview destination"})
+			if edited then
+				local candidate = {}
+				for key, value in pairs(plan) do candidate[key] = value end
+				local ok, problem = pcall(M.destination, ports, candidate, edited)
+				if ok then
+					for _, key in ipairs({"target_root","target_cwd","git_preview","warnings","notice","note"}) do
+						plan[key] = candidate[key]
+					end
+				else
+					print("Cannot use that destination: " .. tostring(problem):gsub("%c", " "))
+				end
+			end
+		else
+			return false
+		end
+	end
 end
 
 return M

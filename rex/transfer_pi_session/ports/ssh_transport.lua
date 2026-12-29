@@ -30,23 +30,6 @@ function M.parse_ssh_endpoint(endpoint)
 	return { dest = dest, port = tonumber(port) }
 end
 
----The git URL of a directory on a host.
----@param host TransferHost
----@param path string  absolute
----@return string
-function M.git_url(host, path)
-	if host.is_local then
-		return path
-	end
-	local port = host.ssh.port and (":" .. host.ssh.port) or ""
-	return "ssh://" .. host.ssh.dest .. port .. path
-end
-
----What git should use as ssh, so pushes never prompt either.
-function M.git_ssh_command()
-	return "ssh " .. table.concat(SSH_OPTIONS, " ")
-end
-
 ---How rsync should name a directory on a host: its `-e` remote shell (nil for a
 ---local host) and the destination argument.
 ---@param host TransferHost
@@ -57,7 +40,7 @@ function M.rsync_destination(host, path)
 	if host.is_local then
 		return nil, path
 	end
-	local remote_shell = M.git_ssh_command()
+	local remote_shell = "ssh " .. table.concat(SSH_OPTIONS, " ")
 	if host.ssh.port then
 		remote_shell = remote_shell .. " -p " .. host.ssh.port
 	end

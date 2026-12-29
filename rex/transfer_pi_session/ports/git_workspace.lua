@@ -1,6 +1,6 @@
--- Git never connects to the other host. The coordinator copies a private bundle;
--- only a new repository created for this snapshot may be resumed.
+-- Git never connects to the other host. The coordinator copies a private bundle.
 local shell = require("shell")
+local checkout = require("ports.git_checkout")
 
 local M = { KIND = "git" }
 
@@ -13,7 +13,8 @@ export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 \
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 git() {
   command git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
-    -c core.untrackedCache=false -c submodule.recurse=false -c gc.auto=0 "$@"
+    -c core.untrackedCache=false -c core.splitIndex=false -c core.quotePath=true \
+    -c submodule.recurse=false -c gc.auto=0 -c maintenance.auto=false "$@"
 }
 # Attributes can select external programs even for add and checkout-index.
 check_filters() {
@@ -91,6 +92,7 @@ local function script(plan, snapshot, body, bundle)
 	if not plan.transfer_id:match("^[%w_-]+$") or plan.ref ~= "refs/pi-transfer/" .. plan.transfer_id then
 		error("Invalid Git transfer ref", 0)
 	end
+	local preview = plan.git_preview or {}
 	return shell.script({
 		SOURCE = ws.root,
 		ROOT = plan.target_root,
@@ -101,7 +103,15 @@ local function script(plan, snapshot, body, bundle)
 		COMMIT = snapshot and snapshot.commit,
 		TREE = snapshot and snapshot.tree,
 		BUNDLE = bundle,
-	}, { "SOURCE", "ROOT", "PREFIX", "BASE", "BRANCH", "REF", "COMMIT", "TREE", "BUNDLE" }, GIT .. body)
+		APPROVED = preview.fingerprint,
+		EXPECTED_INDEX = preview.index,
+		EXPECTED_WORK = preview.work,
+		LOCAL_EXTRAS = preview.untracked or "",
+		FINAL = preview.final,
+	}, {
+		"SOURCE", "ROOT", "PREFIX", "BASE", "BRANCH", "REF", "COMMIT", "TREE", "BUNDLE",
+		"APPROVED", "EXPECTED_INDEX", "EXPECTED_WORK", "FINAL", "LOCAL_EXTRAS",
+	}, GIT .. body)
 end
 
 local TARGET = [[
@@ -129,25 +139,13 @@ require_empty() {
 }
 ]]
 
-function M.check_target(transport, plan)
-	if not plan.workspace.head then
-		return { "the repository at " .. plan.workspace.root .. " has no commits yet" }
-	end
-	local result = transport.run_script(plan.target, script(plan, nil, TARGET .. "require_empty"))
-	if not result.ok then
-		local reason = result.timed_out and "Git preflight timed out" or shell.trim(result.stderr)
-		return { plan.target.label .. ":" .. plan.target_root .. ": " .. reason }
-	end
-	return {}
-end
-
 local SOURCE = [[
 cd "$SOURCE"
 top=$(git rev-parse --show-toplevel)
 [ "$top" = "$SOURCE" ] || fail 'Source repository changed'
 check_head
 check_filters
-]]
+]] .. checkout.idle
 
 local PRIVATE_INDEX = [[
 tmp=$(mktemp -d /tmp/pi-transfer-index.XXXXXXXXXX)
@@ -156,9 +154,9 @@ export GIT_INDEX_FILE="$tmp/index"
 ]]
 
 -- Seed from the real index so staged new files are included even if now ignored.
-local SOURCE_TREE = SOURCE .. [[
+local CAPTURE_TREE = [[
 index=$(git rev-parse --git-path index)
-]] .. PRIVATE_INDEX .. [[
+export GIT_INDEX_FILE="$tmp/index"
 cp "$index" "$GIT_INDEX_FILE"
 git add -A -- >/dev/null
 # This is a guardrail, not a secret scanner: history and transcripts still need review.
@@ -169,15 +167,22 @@ unset GIT_INDEX_FILE
 check_head
 ]]
 
+local SOURCE_TREE = SOURCE .. [[
+tmp=$(mktemp -d /tmp/pi-transfer-index.XXXXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+]] .. CAPTURE_TREE
+
+local PREVIEW_SOURCE = SOURCE .. checkout.scratch .. CAPTURE_TREE
+
 function M.is_snapshot_current(transport, plan, snapshot)
 	if not snapshot then
 		return false
 	end
 	transport.must_run_script(
 		plan.source,
-		script(plan, snapshot, SOURCE_TREE .. [[
+		script(plan, snapshot, PREVIEW_SOURCE .. [[
 check_snapshot
-[ "$actual_tree" = "$TREE" ] || fail 'Source files changed since the snapshot; retry with fresh=true'
+[ "$actual_tree" = "$TREE" ] || fail 'Source files changed since the snapshot; review again'
 ]]),
 		"verifying the source snapshot",
 		{ timeout = 300 }
@@ -185,22 +190,32 @@ check_snapshot
 	return true
 end
 
-function M.snapshot(transport, plan)
-	local out = transport.must_run_script(
-		plan.source,
-		script(plan, nil, SOURCE_TREE .. [[
+local COMMIT_TREE = [[
 commit=$(git -c user.name=pi-transfer -c user.email=pi-transfer@localhost \
   commit-tree "$actual_tree" -p "$BASE" -m "pi-transfer $REF ${tmp##*/}")
 printf 'tree=%s\ncommit=%s\n' "$actual_tree" "$commit"
-]]),
-		"snapshotting the working tree",
-		{ timeout = 300 }
-	)
+]]
+
+local function snapshot_ids(out)
 	local info = shell.parse_key_values(out)
 	if not valid_oid(info.commit) or not valid_oid(info.tree) then
 		error("Snapshot did not return valid Git object IDs", 0)
 	end
 	return { commit = info.commit, tree = info.tree }
+end
+
+function M.snapshot(transport, plan)
+	local out = transport.must_run_script(
+		plan.source,
+		script(plan, nil, SOURCE_TREE .. COMMIT_TREE),
+		"snapshotting the working tree",
+		{ timeout = 300 }
+	)
+	local snapshot = snapshot_ids(out)
+	if snapshot.tree ~= plan.git_preview.tree then
+		error("Source files changed since preview; review again", 0)
+	end
+	return snapshot
 end
 
 -- The ref exists only while Git enumerates the bundle. Never replace or delete
@@ -212,18 +227,32 @@ trap 'git update-ref --no-deref -d "$REF" "$COMMIT"' EXIT
 git bundle create -q "$BUNDLE" "$REF"
 ]]
 
-local IMPORT_BUNDLE = TARGET .. [[
-require_empty
-mkdir -p "$ROOT"
-cd "$ROOT"
-mkdir .git
-case ${#BASE} in 40) format=sha1;; 64) format=sha256;; esac
-git init -q --template= --object-format="$format" --initial-branch=pi-transfer-pending .
+local UNBUNDLE = [[
 heads=$(git bundle list-heads "$BUNDLE")
 [ "$heads" = "$COMMIT $REF" ] || fail 'Unexpected Git bundle refs'
 git -c transfer.fsckObjects=true bundle unbundle "$BUNDLE" >/dev/null
 check_snapshot
 git fsck --strict --no-dangling "$COMMIT" >/dev/null
+]]
+
+local EMPTY_TARGET = [[
+require_empty
+identity=missing
+if [ -d "$ROOT" ]; then identity=$(ls -di "$ROOT"); fi
+fingerprint=$(printf '%s\n' "$ROOT" "$PREFIX" "$identity" "$BASE" "$BRANCH" | git hash-object --stdin)
+]]
+
+local IMPORT_BUNDLE = TARGET .. EMPTY_TARGET .. [[
+[ "$APPROVED" = "$fingerprint" ] || fail 'Destination changed since preview; review again'
+if [ "$identity" = missing ]; then
+  mkdir -p "$(dirname "$ROOT")"
+  mkdir "$ROOT"
+fi
+cd "$ROOT"
+mkdir .git
+case ${#BASE} in 40) format=sha1;; 64) format=sha256;; esac
+git init -q --template= --object-format="$format" --initial-branch=pi-transfer-pending .
+]] .. UNBUNDLE .. [[
 printf '%s\n' "$COMMIT" >.git/pi-transfer-pending
 ]]
 
@@ -234,17 +263,120 @@ local function with_bundle(transport, host, use)
 	if not dir:match("^/tmp/pi%-transfer%.%w%w%w%w%w%w%w%w%w%w$") then
 		error("Invalid Git staging directory", 0)
 	end
-	local ok, err = pcall(use, dir .. "/snapshot.bundle")
+	local ok, result = pcall(use, dir .. "/snapshot.bundle")
 	transport.must_run_script(host, shell.script({ DIR = dir }, { "DIR" }, [[
 rm -f "$DIR/snapshot.bundle" "$DIR/snapshot.bundle.lock"
 rmdir "$DIR"
 ]]), "removing the temporary Git bundle")
 	if not ok then
-		error(err, 0)
+		error(result, 0)
 	end
+	return result
+end
+
+local REUSE = TARGET .. checkout.open .. checkout.scratch
+local COMPARE = checkout.inspect .. checkout.compare
+
+-- The temporary bare repository owns the preview ref. Neither the source
+-- nor the destination gets new objects, refs, index updates or worktree files.
+local PREVIEW_BUNDLE = PREVIEW_SOURCE .. COMMIT_TREE .. [[
+case ${#BASE} in 40) format=sha1;; 64) format=sha256;; esac
+export GIT_DIR="$tmp/repo"
+git init -q --bare --template= --object-format="$format"
+git update-ref "$REF" "$commit" ''
+git bundle create -q "$BUNDLE" "$REF"
+]]
+
+local function preview_script(transport, host, plan, snapshot, body, bundle)
+	local diagnostic = [[
+fail() { printf 'pi-preview: %s\n' "$1" >&2; exit 1; }
+]]
+	local result = transport.run_script(host, script(plan, snapshot, diagnostic .. body, bundle), { timeout = 900 })
+	if not result.ok then
+		-- Only relay our own diagnostics, never Git output or bundle contents.
+		local reason = (result.stderr or ""):match("pi%-preview: ([^\r\n]+)")
+		error({ reason = reason or "Cannot verify Git checkout safely" }, 0)
+	end
+	return result.stdout
+end
+
+local function prepare_preview(transport, plan)
+	local target = preview_script(transport, plan.target, plan, nil, TARGET .. [[
+if [ -e "$ROOT/.git" ]; then printf 'reuse=yes\n'; exit 0; fi
+]] .. EMPTY_TARGET .. [[
+printf 'fingerprint=%s\n' "$fingerprint"
+]])
+	local state = shell.parse_key_values(target)
+	if state.reuse ~= "yes" then
+		local out = preview_script(transport, plan.source, plan, nil, PREVIEW_SOURCE .. [[
+printf 'tree=%s\n' "$actual_tree"
+]])
+		local tree = shell.parse_key_values(out).tree
+		assert(valid_oid(tree) and valid_oid(state.fingerprint))
+		return {
+			lines = { "Restore Git checkout from bundle at " .. plan.target_root },
+			action = "Move here",
+			reuse = false,
+			tree = tree,
+			fingerprint = state.fingerprint,
+		}
+	end
+	return with_bundle(transport, plan.source, function(from)
+		local snapshot = snapshot_ids(preview_script(transport, plan.source, plan, nil, PREVIEW_BUNDLE, from))
+		return with_bundle(transport, plan.target, function(to)
+			transport.copy_file(plan.source, plan.target, from, to)
+			local body = REUSE .. UNBUNDLE .. COMPARE .. checkout.describe
+			local out = preview_script(transport, plan.target, plan, snapshot, body, to)
+			local info = shell.parse_key_values(out)
+			assert(info.action and valid_oid(info.fingerprint))
+			assert(valid_oid(info.index) and valid_oid(info.work) and valid_oid(info.final))
+			local lines, extras = {}, {}
+			for line in out:gmatch("\nuntracked=([^\r\n]+)") do
+				table.insert(extras, line)
+			end
+			for line in out:gmatch("line=([^\r\n]+)") do
+				table.insert(lines, line)
+			end
+			return {
+				lines = lines,
+				action = info.action,
+				reuse = true,
+				tree = snapshot.tree,
+				fingerprint = info.fingerprint,
+				index = info.index,
+				work = info.work,
+				untracked = table.concat(extras, "\n"),
+				final = info.final,
+			}
+		end)
+	end)
+end
+
+function M.preview(transport, plan)
+	if not plan.workspace.head then
+		return nil, "Source repository has no commits yet"
+	end
+	local ok, result = pcall(prepare_preview, transport, plan)
+	if not ok then
+		return nil, type(result) == "table" and result.reason or "Cannot prepare Git preview safely"
+	end
+	return result
+end
+
+local function reuse_approved(plan, snapshot)
+	local preview = plan.git_preview
+	assert(preview, "Git transfer requires a reviewed destination")
+	if not valid_oid(preview.fingerprint) or preview.tree ~= snapshot.tree then
+		error("Git snapshot differs from preview; review again", 0)
+	end
+	return preview.reuse
 end
 
 function M.ship(transport, plan, snapshot)
+	local import = IMPORT_BUNDLE
+	if reuse_approved(plan, snapshot) then
+		import = REUSE .. UNBUNDLE .. COMPARE .. checkout.revalidate .. UNBUNDLE
+	end
 	with_bundle(transport, plan.source, function(from)
 		transport.must_run_script(
 			plan.source,
@@ -256,7 +388,7 @@ function M.ship(transport, plan, snapshot)
 			transport.copy_file(plan.source, plan.target, from, to)
 			transport.must_run_script(
 				plan.target,
-				script(plan, snapshot, IMPORT_BUNDLE, to),
+				script(plan, snapshot, import, to),
 				"importing the snapshot bundle",
 				{ timeout = 900 }
 			)
@@ -330,15 +462,38 @@ local function target_state(transport, plan, snapshot)
 	return state
 end
 
+local function probe_reuse(transport, plan, snapshot, body)
+	local probe = script(plan, snapshot, REUSE .. "check_snapshot\n" .. body)
+	local result = transport.run_script(plan.target, probe, { timeout = 300 })
+	return result.ok
+end
+
 function M.is_shipped(transport, plan, snapshot)
+	if reuse_approved(plan, snapshot) then
+		return probe_reuse(transport, plan, snapshot, "")
+	end
 	return target_state(transport, plan, snapshot) ~= "empty"
 end
 
 function M.is_restored(transport, plan, snapshot)
+	if reuse_approved(plan, snapshot) then
+		return probe_reuse(transport, plan, snapshot, checkout.verify)
+	end
 	return target_state(transport, plan, snapshot) == "restored"
 end
 
 function M.restore(transport, plan, snapshot)
+	M.is_snapshot_current(transport, plan, snapshot)
+	if reuse_approved(plan, snapshot) then
+		local restore = REUSE .. "check_snapshot\n" .. COMPARE .. checkout.revalidate .. checkout.apply .. checkout.verify
+		transport.must_run_script(
+			plan.target,
+			script(plan, snapshot, restore),
+			"reusing the Git checkout",
+			{ timeout = 300 }
+		)
+		return
+	end
 	transport.must_run_script(
 		plan.target,
 		script(plan, snapshot, TARGET .. OPEN_TARGET .. CHECK_PENDING .. [[

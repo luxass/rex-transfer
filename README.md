@@ -1,50 +1,60 @@
 # Rex Transfer
 
-Move a saved Pi conversation and its workspace between this machine and an SSH host registered in Rex. **Transfer Pi Session to Host…** sends; **Bring Pi Session Here…** pulls. Run either on the machine with SSH access. The guest never needs a login on your laptop. There is no daemon, host registry, relay or background sync.
+Continue a saved Pi conversation on a different Rex host. Move the conversation alone or bring one project with it. This forks history; it does not migrate a running process.
 
-## Installation
+## Move a session
 
-The pilot uses `main` directly. No npm package, build step or release tag is needed. Use the same revision on both machines. With access to the private repository, install from Git in fish:
+1. Open a **local** Rex window on one of the two machines. In the palette, choose **Transfer Pi Session…**. The optional Pi command `/transfer` opens the same picker.
+2. Pick the **source machine**. Only that machine's saved Pi panes are listed. Pick a conversation, or go back to choose another machine.
+3. For a local conversation, pick a destination. For a remote conversation, the destination is this machine. A third machine cannot relay the move.
+4. If Pi started inside a Git checkout, the project is already selected. Otherwise enter one absolute or `~/` project path on the source. Press Enter for conversation only. Never select your home directory.
+5. Review the folder and any Git changes. You can edit the destination or keep the source open. Choose **Move** or the specific branch action in the preview.
 
-```fish
-pi install git:github.com/luxass/rex-transfer@main
+```text
+Transfer Pi Session…
+  From this machine → choose Pi → choose host ──┐
+  From another host → choose Pi → come here ───┴→ review → move
 ```
 
-Alternatively, link `~/.pi/agent/extensions/rex-transfer.ts` to the checkout's `pi/index.ts`, or copy that file to an isolated guest without repository access. Use only one installation method.
+Rex uses searchable native pickers for machines and Pi sessions, a text field for project paths, and a native confirmation menu. Preparation runs in the background. The floating terminal opens for progress only after confirmation. Numbered choices are only a fallback when no connected client supports prompts. Cancel closes only the worker. After the new Pi fork reports idle, Rex closes only the selected source pane unless you chose to keep it. Your source files stay where they were.
 
-Pi reads the root manifest and loads `pi/index.ts`. On each machine where you initiate transfers, link the Lua directory from that same checkout. Locate the installed checkout with `pi list`. Do not replace an existing action or load both the old dots extension and the package.
+## Where files go
 
-```fish
-read -P 'Absolute path to the checkout: ' checkout
-set action ~/.config/rex/transfer_pi_session
-if test -f "$checkout/rex/transfer_pi_session/run.lua"; and not test -e "$action"; and not test -L "$action"
-    mkdir -p ~/.config/rex
-    ln -s "$checkout/rex/transfer_pi_session" "$action"
-end
-```
+| Source | Destination |
+| --- | --- |
+| No project | A fresh `~/Rex Imports/<session>` folder |
+| Project outside your home | `~/Rex Imports/<project>` |
+| Project under your home | Same relative path, including a nested starting directory |
+| Incompatible checkout or occupied plain folder | A new sibling ending in `-import`, then `-import-2`, etc. |
 
-In Rex's existing `~/.config/rex/init.lua`, load `require("transfer_pi_session")` once. Reload Rex configuration and Pi after installation. The package does not change your config. A host receiving transfers only needs the Pi extension, not the palette action.
+New checkouts use a Git bundle, including unpublished commits. They do not get your remote credentials or an origin. Incoming worktree edits arrive unstaged. Existing checkouts keep their local staging. Preview uses private temporary Git objects and may transfer a bundle for comparison **before** confirmation. Cancel does not apply the changes.
 
-## Use
+- Same branch: reuse matching history, offer a fast-forward if behind, or preserve newer local commits if ahead.
+- Different branch: explicitly approve switching or creating the branch. Dirty or busy checkouts cannot switch.
+- Separate local edits: review which paths stay and which arrive. An overlap, including an ignored path, blocks reuse even if the edits are on different lines. Divergent branches need a separate merge.
+- Unrelated histories, linked or sparse destination checkouts, unsupported filenames and submodules can require another folder. A final check detects changed state, but Git updates are not transactional. Avoid concurrent edits.
 
-1. Check that the selected Rex host has an SSH endpoint with noninteractive SSH and SFTP. Both hosts need Rex, Git and working Pi installations. Plain directories also need Python 3 and rsync. The destination Pi version must be at least the source version.
-2. In an idle saved Pi session use `/transfer` or `/transfer devbox-1`. To pull, run **Bring Pi Session Here…** from a local Rex window, pick the host and then a live remote pane. If the picker is empty check the extension on the source, then confirm Pi has saved a reply.
-3. Review the destination. Home-relative paths follow the destination home. Pick an explicit root for other paths. A nested Git working directory stays nested. Choose an absent or empty directory; existing checkouts are deliberately refused. If occupied, rerun and choose another root.
-4. Confirm the destination and scope. The destination forks the session with project-local Pi settings disabled. Open the reported tab. The worker verifies the target before closing the original Pi pane. Source files remain. This is not a process migration.
+Plain directories copy selected files with rsync and reject links. They exclude common credentials, dependency trees and caches. Git omits ignored untracked files. **History, transcripts and other files can still contain secrets.** Inspect the source and destination permissions before starting. The fork gets a relocation note, not a new model prompt. Processes, login sessions, dependencies and machine settings are not migrated.
 
-### Review before moving
+## Install from a reviewed checkout
 
-The transcript, branch history and untracked files can contain private data. Only transfer between authorized machines. Review files and history yourself: exclusions cannot detect every secret. Git uses a private snapshot index and a temporary bundle, not a push to an upstream remote. The destination has no configured origin; staged changes arrive unstaged. Ignored untracked files, stashes, running processes, logins and machine settings are not synchronized. Plain directories use a filtered rsync copy and reject links. Reinstall dependencies only after reviewing the destination.
+Use matching revisions. No build, daemon, separate registry or npm dependency is required. Each endpoint needs Rex and Pi. Use a configured Rex SSH host with noninteractive SSH and SFTP from the initiating machine. Git projects require Git; plain copies also require Python 3 and rsync. The receiving Pi must not be older than the source Pi.
 
-### Preview and recovery
+**Initiating host:** load the root Pi package or its `pi/index.ts` entry point, not both. Keep `pi/record.ts` next to it in the checkout. For a local checkout, in fish:
 
 ```fish
-rex do transfer_pi_session host=devbox-1 dry_run=true
-rex do bring_pi_session host=devbox-1 keep_source=true
+set checkout ~/dev/rex-transfer
+mkdir -p ~/.config/rex ~/.pi/agent/extensions
+ln -s "$checkout/pi/index.ts" ~/.pi/agent/extensions/rex-transfer.ts
+ln -s "$checkout/rex/transfer_pi_session" ~/.config/rex/transfer_pi_session
 ```
 
-Use `keep_source=true` to leave the original open. Retry a failed transfer from the initiating machine with the same pane and endpoint. Inspect the printed journal path under `$XDG_STATE_HOME/pi-transfer/journal` (default `~/.local/state/pi-transfer/journal`). If the target launch outcome is unclear, inspect the target first. Use `fresh=true` only after review, with a new empty directory. Do not remove the only copy of a conversation. Copied transcripts are private under the target's `~/.local/state/pi-transfer/transcripts`; remove individual copies after verifying the fork and ruling out a pending resume.
+Only create these links when the paths are unused. Add `require("transfer_pi_session")` once to `~/.config/rex/init.lua`. Run `rex config check`, then `rex config reload`. Use `/reload` in Pi.
 
-### Upgrades and rollback
+**Recording-only host:** install only `pi/record.ts` as a standalone Pi extension. It writes local pane metadata and displays the relocation note. It does not register a transfer command. Do not copy the initiator's host registry, sockets or credentials. Removing the command does not enforce isolation; SSH, Rex and network permissions do.
 
-Update both halves to the same reviewed commit. When tags are available, pin both halves to the same tag. Verify a disposable transfer before changing the shared dots package list. Replace the old standalone Pi extension and old Lua path once, not in parallel with the new installation. Roll back by restoring both prior versions and reloading; do not reuse incompatible unfinished journals. No guest SSH grant or image change is required. See [verification](docs/verification.md).
+## Interrupted moves
+
+Select the same source pane and destination from the same initiating machine. Review the saved plan. A retry checks the endpoint, source and destination. If launch was uncertain, inspect the destination instead of launching again. Keep the original open until you verify the fork. Journals live in `$XDG_STATE_HOME/pi-transfer/journal` (default `~/.local/state/pi-transfer/journal`). Previous journal formats are ignored, not migrated. Remove private transcript copies under `~/.local/state/pi-transfer/transcripts` only after verifying the fork and ruling out a pending retry.
+
+See [verification](docs/verification.md) for disposable checks.

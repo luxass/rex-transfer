@@ -69,40 +69,75 @@ function M.find_host(label)
 	return nil
 end
 
----@return string? label  the label of a local Rex session
 function M.session_label(session_id, source)
 	local view = server_of(source).call("session.view", { session_id = session_id })
 	return view and view.label
 end
 
--- Rex exports REX_BLOCK, but not every server exports REX_SESSION.
-function M.session_for_block(host, block)
-	for _, row in ipairs(must_call(host, "session.list").sessions or {}) do
-		if M.block_exists(host, row.session_id, block) then return row.session_id end
+-- REX_SESSION is optional. Resolve missing owners in one pass across
+-- sessions, not one session.list_blocks call per candidate per session.
+function M.resolve_panes(host, candidates)
+	local owners, labels = {}, {}
+	local missing = false
+	for _, item in ipairs(candidates) do
+		if not item.rex_session then missing = true; break end
 	end
-end
-
-function M.pick_source(host, candidates)
-	local items = {}
 	for _, session in ipairs(must_call(host, "session.list").sessions or {}) do
 		local id = session.session_id
-		for _, record in ipairs(candidates) do
-			if record.rex_session == id or (not record.rex_session and M.block_exists(host, id, record.rex_block)) then
-				local proc = M.terminal_process(host, id, record.rex_block)
-				if proc and proc.foreground_pid == record.pid and not proc.exited then
-					table.insert(items, {
-						id = record.rex_block,
-						title = (session.label or id) .. " · " .. record.rex_block,
-						subtitle = record.cwd,
-					})
+		labels[id] = session.label or id
+		if missing then
+			local view = server_of(host).call("session.list_blocks", {session_id=id})
+			for _, block in ipairs(view and view.blocks or {}) do owners[block.block_id] = id end
+		end
+	end
+	for _, item in ipairs(candidates) do
+		item.rex_session = item.rex_session or owners[item.rex_block]
+	end
+	return labels
+end
+
+function M.source_items(host, candidates)
+	local sessions, items = M.resolve_panes(host, candidates), {}
+	for _, record in ipairs(candidates) do
+		local id = record.rex_session
+		local label = sessions[id]
+		if label then
+			local proc = M.terminal_process(host, id, record.rex_block)
+			if proc and proc.foreground_pid == record.pid and not proc.exited then
+				local cwd = record.cwd
+				if cwd == host.home or cwd:sub(1,#host.home+1) == host.home .. "/" then
+					cwd = "~" .. cwd:sub(#host.home+1)
 				end
+				table.insert(items, {
+					id = record.rex_block,
+					title = label .. " · " .. cwd,
+					subtitle = "Pi " .. record.session_id:sub(-8),
+				})
 			end
 		end
 	end
-	if #items == 0 then
-		error("No live saved Pi pane on " .. host.label .. ". Check the extension and wait for a saved reply.", 0)
+	table.sort(items, function(a,b) return a.title < b.title end)
+	return items
+end
+
+function M.pick_source(host, candidates)
+	local items = M.source_items(host, candidates)
+	local prompt = require("worker_prompt")
+	local title = "Pi sessions on " .. host.name
+	if #items == 0 then title = "No saved live Pi sessions on " .. host.name end
+	-- Rex limits a picker to 2,000 rows, including navigation.
+	local first, size = 1, 1997
+	while true do
+		local page = {}
+		for i=first, math.min(first+size-1, #items) do table.insert(page, items[i]) end
+		if first+size <= #items then table.insert(page, {id="next", title="Next sessions"}) end
+		if first > 1 then table.insert(page, {id="previous", title="Previous sessions"}) end
+		table.insert(page, {id="back", title="Back to machines"})
+		local choice = prompt.pick({title=title, placeholder="Filter by session or folder", items=page})
+		if choice == "next" then first = first+size
+		elseif choice == "previous" then first = first-size
+		else return choice end
 	end
-	return rex.ui.pick({title = "Bring which Pi session here?", items = items})
 end
 
 ---Program status records (OSC 7501) of a terminal block.
@@ -185,13 +220,6 @@ function M.run_in_new_window(host, spec)
 		window_id = window.window_id,
 		block_id = window.block_ids[1],
 	}
-end
-
----Asks the Rex app to show a session. Needs a connected app with Remote Control on.
----@return boolean shown
-function M.show_session_in_app(session_id, window_id)
-	local ok = pcall(rex.client.queue, "session.select", { session_id = session_id, window_id = window_id })
-	return ok
 end
 
 ---Closes a block on a host, ending its program.
