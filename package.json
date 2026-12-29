@@ -1,0 +1,17 @@
+{
+  "name": "rex-transfer",
+  "version": "0.0.0",
+  "private": true,
+  "keywords": [
+    "pi-package",
+    "rex"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "pi": {
+    "extensions": [
+      "./pi/index.ts"
+    ]
+  }
+}
