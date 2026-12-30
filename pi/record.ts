@@ -1,7 +1,6 @@
 /** Passive installation: record this pane and display the relocation note.
  * Never register commands or open a connection to another host.
  */
-import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -64,28 +63,14 @@ export function removePiRexSidecar(
   }
 }
 
-export function rexCliPath(): string {
-  const binDir = process.env.REX_BIN_DIR;
-  return binDir ? join(binDir, "rex") : "rex";
-}
-
 export default function recordRexSession(pi: ExtensionAPI): void {
   const rexBlock = process.env.REX_BLOCK;
   if (!rexBlock) {
     return;
   }
 
-  let rexSession = process.env.REX_SESSION;
-  if (!rexSession) {
-    try {
-      const location = JSON.parse(
-        execFileSync(rexCliPath(), ["whoami", "--json"], { encoding: "utf8", timeout: 3000 }),
-      );
-      if (location.block_id === rexBlock) rexSession = location.session_id;
-    } catch {
-      // Older Rex versions can still resolve the block at transfer time.
-    }
-  }
+  // The transfer worker resolves missing session IDs in bulk from pane IDs.
+  const rexSession = process.env.REX_SESSION;
 
   const recordSession = (ctx: ExtensionContext): void => {
     try {

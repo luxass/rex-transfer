@@ -38,7 +38,7 @@ Plain directories copy selected files with rsync and reject links. They exclude 
 
 ## Install
 
-Use matching revisions. No build, daemon, separate registry or npm dependency is required. Each endpoint needs Rex and Pi. Use a configured Rex SSH host with noninteractive SSH and SFTP from the initiating machine. Git projects require Git; plain copies also require Python 3 and rsync. The receiving Pi must not be older than the source Pi.
+Use matching revisions. No build or daemon is required. Pi installs `ws` for the [local Rex control connection](vendor/rex-sdk/README.md). Each endpoint needs Rex and Pi. Use a configured Rex SSH host with noninteractive SSH and SFTP from the initiating machine. Git projects require Git; plain copies also require Python 3 and rsync. The receiving Pi must not be older than the source Pi.
 
 Install the same Pi package on every machine. Remove any previous standalone extension link first so Pi loads it only once.
 
