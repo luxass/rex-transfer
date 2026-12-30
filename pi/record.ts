@@ -20,7 +20,6 @@ export type PiRexSidecar = {
   /** The pi process; Rex checks it is the pane's foreground process. */
   pid: number;
   rex_block: string;
-  rex_session?: string;
   updated_at: string;
 };
 
@@ -69,9 +68,6 @@ export default function recordRexSession(pi: ExtensionAPI): void {
     return;
   }
 
-  // The transfer worker resolves missing session IDs in bulk from pane IDs.
-  const rexSession = process.env.REX_SESSION;
-
   const recordSession = (ctx: ExtensionContext): void => {
     try {
       writePiRexSidecar({
@@ -81,7 +77,6 @@ export default function recordRexSession(pi: ExtensionAPI): void {
         cwd: ctx.cwd,
         pid: process.pid,
         rex_block: rexBlock,
-        rex_session: rexSession,
         updated_at: new Date().toISOString(),
       });
     } catch (error) {

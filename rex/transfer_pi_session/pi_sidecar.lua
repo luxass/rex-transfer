@@ -26,7 +26,6 @@ done
 			and (not block_id or item.rex_block == block_id)
 			and type(item.cwd) == "string" and not item.cwd:find("%c")
 			and type(item.pid) == "number" and type(item.session_id) == "string"
-			and (item.rex_session == nil or type(item.rex_session) == "string")
 			and (block_id or type(item.session_file) == "string") then
 			table.insert(records, item)
 		end

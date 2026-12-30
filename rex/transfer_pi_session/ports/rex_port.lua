@@ -74,32 +74,33 @@ function M.session_label(session_id, source)
 	return view and view.label
 end
 
--- REX_SESSION is optional. Resolve missing owners in one pass across
--- sessions, not one session.list_blocks call per candidate per session.
-function M.resolve_panes(host, candidates)
-	local owners, labels = {}, {}
-	local missing = false
-	for _, item in ipairs(candidates) do
-		if not item.rex_session then missing = true; break end
-	end
-	for _, session in ipairs(must_call(host, "session.list").sessions or {}) do
-		local id = session.session_id
-		labels[id] = session.label or id
-		if missing then
-			local view = server_of(host).call("session.list_blocks", {session_id=id})
-			for _, block in ipairs(view and view.blocks or {}) do owners[block.block_id] = id end
+-- A window can move between sessions without restarting Pi. Resolve the
+-- current owners by exact block ID, without attaching to unrelated sessions.
+function M.pane_owners(host, block_ids)
+	local owners = {}
+	if #block_ids == 0 then return owners end
+	local reply = must_call(host, "target.resolve", { kinds = { "block" }, queries = block_ids })
+	for i, result in ipairs(reply.results) do
+		local target = result.target
+		if result.status == "resolved" and target and target.block_id == block_ids[i] then
+			owners[target.block_id] = target.session_id
 		end
 	end
-	for _, item in ipairs(candidates) do
-		item.rex_session = item.rex_session or owners[item.rex_block]
-	end
-	return labels
+	return owners
 end
 
 function M.source_items(host, candidates)
-	local sessions, items = M.resolve_panes(host, candidates), {}
+	if #candidates == 0 then return {} end
+	local block_ids, sessions, items = {}, {}, {}
+	for i, record in ipairs(candidates) do
+		block_ids[i] = record.rex_block
+	end
+	local owners = M.pane_owners(host, block_ids)
+	for _, session in ipairs(must_call(host, "session.list").sessions or {}) do
+		sessions[session.session_id] = session.label or session.session_id
+	end
 	for _, record in ipairs(candidates) do
-		local id = record.rex_session
+		local id = owners[record.rex_block]
 		local label = sessions[id]
 		if label then
 			local proc = M.terminal_process(host, id, record.rex_block)
