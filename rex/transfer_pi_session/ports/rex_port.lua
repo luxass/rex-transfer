@@ -74,24 +74,29 @@ function M.session_label(session_id, source)
 	return view and view.label
 end
 
--- REX_SESSION is optional. Resolve missing owners in one pass across
--- sessions, not one session.list_blocks call per candidate per session.
+-- REX_SESSION is optional. session.list_blocks requires an attachment, but
+-- target.resolve can look up pane owners before we know which sessions to attach.
 function M.resolve_panes(host, candidates)
-	local owners, labels = {}, {}
-	local missing = false
+	local queries, missing = {}, {}
 	for _, item in ipairs(candidates) do
-		if not item.rex_session then missing = true; break end
-	end
-	for _, session in ipairs(must_call(host, "session.list").sessions or {}) do
-		local id = session.session_id
-		labels[id] = session.label or id
-		if missing then
-			local view = server_of(host).call("session.list_blocks", {session_id=id})
-			for _, block in ipairs(view and view.blocks or {}) do owners[block.block_id] = id end
+		if not item.rex_session then
+			table.insert(queries, item.rex_block)
+			table.insert(missing, item)
 		end
 	end
-	for _, item in ipairs(candidates) do
-		item.rex_session = item.rex_session or owners[item.rex_block]
+	if #queries > 0 then
+		local reply = must_call(host, "target.resolve", { kinds = { "block" }, queries = queries })
+		for i, result in ipairs(reply.results) do
+			local target = result.target
+			if result.status == "resolved" and target and target.block_id == queries[i] then
+				missing[i].rex_session = target.session_id
+			end
+		end
+	end
+
+	local labels = {}
+	for _, session in ipairs(must_call(host, "session.list").sessions or {}) do
+		labels[session.session_id] = session.label or session.session_id
 	end
 	return labels
 end
