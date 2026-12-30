@@ -36,22 +36,29 @@ New checkouts use a Git bundle, including unpublished commits. They do not get y
 
 Plain directories copy selected files with rsync and reject links. They exclude common credentials, dependency trees and caches. Git omits ignored untracked files. **History, transcripts and other files can still contain secrets.** Inspect the source and destination permissions before starting. The fork gets a relocation note, not a new model prompt. Processes, login sessions, dependencies and machine settings are not migrated.
 
-## Install from a reviewed checkout
+## Install
 
 Use matching revisions. No build, daemon, separate registry or npm dependency is required. Each endpoint needs Rex and Pi. Use a configured Rex SSH host with noninteractive SSH and SFTP from the initiating machine. Git projects require Git; plain copies also require Python 3 and rsync. The receiving Pi must not be older than the source Pi.
 
-**Initiating host:** load the root Pi package or its `pi/index.ts` entry point, not both. Keep `pi/record.ts` next to it in the checkout. For a local checkout, in fish:
+Install the same Pi package on every machine. Remove any previous standalone extension link first so Pi loads it only once.
 
 ```fish
-set checkout ~/dev/rex-transfer
-mkdir -p ~/.config/rex ~/.pi/agent/extensions
-ln -s "$checkout/pi/index.ts" ~/.pi/agent/extensions/rex-transfer.ts
+sfw pi install git:github.com/luxass/rex-transfer
+```
+
+**Recording-only hosts** need nothing else. In Rex, the extension records local pane metadata and displays relocation notes. It does not configure SSH or install a Rex action.
+
+**Initiating hosts** also need the Lua action. With Pi's default package directory and an unused link path:
+
+```fish
+set checkout ~/.pi/agent/git/github.com/luxass/rex-transfer
+mkdir -p ~/.config/rex
 ln -s "$checkout/rex/transfer_pi_session" ~/.config/rex/transfer_pi_session
 ```
 
-Only create these links when the paths are unused. Add `require("transfer_pi_session")` once to `~/.config/rex/init.lua`. Run `rex config check`, then `rex config reload`. Use `/reload` in Pi.
+Add `require("transfer_pi_session")` once to `~/.config/rex/init.lua`. Run `rex config check`, then `rex config reload`. Use `/reload` in Pi. Pi checks the server action list once at startup or reload. If the action is absent or the lookup fails, recording continues without the `/transfer` shortcut.
 
-**Recording-only host:** install only `pi/record.ts` as a standalone Pi extension. It writes local pane metadata and displays the relocation note. It does not register a transfer command. Do not copy the initiator's host registry, sockets or credentials. Removing the command does not enforce isolation; SSH, Rex and network permissions do.
+Do not copy the initiator's host registry, sockets or credentials. Hiding the shortcut does not enforce isolation; SSH, Rex and network permissions do.
 
 ## Interrupted moves
 
