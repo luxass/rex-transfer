@@ -4,6 +4,7 @@
 
 local shell = require("shell")
 local pi_sidecar = require("pi_sidecar")
+local rex_port = require("ports.rex_port")
 
 local transport = require("ports.ssh_transport")
 local M = {}
@@ -35,16 +36,16 @@ function M.locate_session(block_id, host)
 	if not sidecar then
 		return nil, "No Pi session metadata for this pane on " .. host.label .. ". Check the recording extension."
 	end
-	if not sidecar.rex_session then require("ports.rex_port").resolve_panes(host, {sidecar}) end
 	if type(sidecar.session_file) ~= "string" or sidecar.session_file == "" then
 		return nil, "this pi session is ephemeral (--no-session), so there is nothing to transfer"
 	end
 	if not absolute(sidecar.cwd) or not absolute(sidecar.session_file)
-		or not sidecar.session_file:match("%.jsonl$") or type(sidecar.session_id) ~= "string"
-		or type(sidecar.pid) ~= "number" or type(sidecar.rex_session) ~= "string" then
-		return nil, "invalid Pi session metadata: cwd=" .. tostring(absolute(sidecar.cwd))
-			.. ", transcript=" .. tostring(absolute(sidecar.session_file)) .. ", session=" .. type(sidecar.session_id)
-			.. ", pid=" .. type(sidecar.pid) .. ", Rex session=" .. type(sidecar.rex_session)
+		or not sidecar.session_file:match("%.jsonl$") then
+		return nil, "Invalid Pi working directory or transcript path on " .. host.label
+	end
+	local owner = rex_port.pane_owners(host, { block_id })[block_id]
+	if not owner then
+		return nil, "Pi pane no longer available on " .. host.label .. ". Select a live session."
 	end
 	return {
 		agent = M.AGENT_NAME,
@@ -52,7 +53,7 @@ function M.locate_session(block_id, host)
 		file = sidecar.session_file,
 		cwd = sidecar.cwd,
 		block_id = block_id,
-		rex_session_id = sidecar.rex_session,
+		rex_session_id = owner,
 		pid = sidecar.pid,
 	}
 end
