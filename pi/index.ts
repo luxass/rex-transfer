@@ -1,22 +1,23 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { join } from "node:path";
+import { hasServerAction, invokeAction } from "../vendor/rex-sdk/actions.js";
 import recordRexSession from "./record.js";
 
-/** Only install this entry point on hosts that can initiate a move. */
-export default function rexTransfer(pi: ExtensionAPI): void {
+const transferAction = "transfer_pi_session";
+
+export default async function rexTransfer(pi: ExtensionAPI): Promise<void> {
+  const block = process.env.REX_BLOCK;
+  if (!block) return;
   recordRexSession(pi);
-  if (!process.env.REX_BLOCK) return;
+  if (!(await hasServerAction(transferAction).catch(() => false))) return;
+
   pi.registerCommand("transfer", {
     description: "Open the Rex machine and Pi session picker",
     handler: async (_, ctx) => {
       await ctx.waitForIdle();
-      const cli = process.env.REX_BIN_DIR ? join(process.env.REX_BIN_DIR, "rex") : "rex";
-      const result = await pi.exec(cli, ["do", "transfer_pi_session"]);
-      if (result.code !== 0) {
-        ctx.ui.notify(
-          (result.stderr || result.stdout).trim() || "Rex transfer action unavailable",
-          "error",
-        );
+      try {
+        await invokeAction(transferAction, block);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }
     },
   });

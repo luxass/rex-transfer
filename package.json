@@ -13,5 +13,11 @@
     "extensions": [
       "./pi/index.ts"
     ]
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2"
   }
 }
